@@ -1,9 +1,8 @@
 import logging
 import secrets
-import time
 
 import redis
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -13,18 +12,44 @@ from app.config import settings
 from app.db import get_db, required
 from app.deps import bearer, get_current_user
 from app.models import User
+from app.observability import ApiError
 from app.rate_limit_deps import (
+    limit_google_per_address,
     limit_login_per_account,
     limit_otp_request_per_phone,
     limit_otp_verify_per_phone,
     limit_signup_per_email,
 )
 from app.redis_client import get_redis
-from app.schemas import Credentials, OtpRequest, OtpRequestOut, OtpVerify, TokenOut, UserOut
+from app.schemas import Credentials, GoogleSignIn, LoginIn, OtpRequest, OtpRequestOut, OtpVerify, TokenOut, UserOut
 from app.security import create_access_token, decode_token, hash_password, verify_password
-from app.services import otp_delivery, rate_limit, session_service
+from app.services import captcha, google_auth, otp_delivery, rate_limit, refresh_service, session_service
 
 router = APIRouter(tags=["auth"])
+
+CSRF_HEADER = "X-CSRF-Protection"
+
+
+def _cookie_header(value: str, max_age: int) -> str:
+    """The Set-Cookie line for the refresh cookie. HttpOnly: JavaScript cannot read it. The path limits which
+    requests carry it. (max_age 0 deletes it.)"""
+    parts = [
+        f"{settings.refresh_cookie_name}={value}",
+        f"Max-Age={max_age}",
+        f"Path={settings.refresh_cookie_path}",
+        "HttpOnly",
+        f"SameSite={settings.cookie_samesite.capitalize()}",
+    ]
+    if settings.cookie_secure:
+        parts.append("Secure")
+    return "; ".join(parts)
+
+
+def _start_session(db: Session, response: Response, user: User) -> TokenOut:
+    """Sign-in succeeded: put the long-lived part in the cookie and hand back the short access token."""
+    token = refresh_service.start_family(db, user.id)
+    response.headers.append("set-cookie", _cookie_header(token, settings.refresh_token_days * 86400))
+    return TokenOut(access_token=create_access_token(user.id))
 
 
 @router.post(
@@ -48,39 +73,78 @@ def signup(body: Credentials, db: Session = Depends(get_db)):
 
 
 @router.post("/auth/login", response_model=TokenOut, dependencies=[Depends(limit_login_per_account)])
-def login(body: Credentials, db: Session = Depends(get_db)):
-    user = db.scalar(select(User).where(User.email == body.email.lower()))
+def login(body: LoginIn, response: Response, db: Session = Depends(get_db), r: redis.Redis = Depends(get_redis)):
+    email = body.email.lower()
+    # After a few wrong passwords for this email, ask for a captcha BEFORE looking at the password, so a
+    # guessing script cannot keep trying. A real person solves it and is never locked out.
+    if captcha.required(r, email):
+        if not body.captcha_token:
+            raise ApiError(428, "Please complete the captcha to continue.", code="captcha_required")
+        if not captcha.verify(body.captcha_token):
+            raise ApiError(428, "The captcha was not accepted. Please try again.", code="captcha_required")
+    user = db.scalar(select(User).where(User.email == email))
     # Same message for "no such user" and "wrong password": don't leak which emails exist.
     if user is None or not verify_password(body.password, user.password_hash):
+        captcha.record_failure(r, email)  # counted for unknown emails too, so the captcha does not reveal them
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Wrong email or password")
-    return TokenOut(access_token=create_access_token(user.id))
+    captcha.forget(r, email)
+    return _start_session(db, response, user)
 
 
 @router.post("/auth/refresh", response_model=TokenOut)
 def refresh(
-    creds: HTTPAuthorizationCredentials | None = Depends(bearer),
-    user: User = Depends(get_current_user),
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    csrf: str | None = Header(default=None, alias=CSRF_HEADER),
 ):
-    """Swap a still-valid token for a fresh one (a sliding session): anyone who keeps using
-    the site stays signed in. But never past `max_session_days` from the ORIGINAL sign-in,
-    and a token that already expired or was logged out cannot be refreshed, so a stolen
-    token does not live forever."""
-    if creds is None:
+    """Trade the refresh cookie for a new access token (and a new cookie: see refresh_service).
+    The custom header is the CSRF guard: a page on another site cannot send it without our CORS
+    permission, and the cookie's SameSite setting already keeps it off cross-site requests."""
+    if csrf != "1":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"Missing {CSRF_HEADER} header")
+    token = request.cookies.get(settings.refresh_cookie_name)
+    if not token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not signed in")
-    claims = decode_token(creds.credentials) or {}
-    started = int(claims.get("sst", time.time()))
-    if time.time() - started > settings.max_session_days * 86400:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "This session is too old. Please sign in again.")
-    return TokenOut(access_token=create_access_token(user.id, session_start=started))
+    try:
+        rotation = refresh_service.rotate(db, token)
+        user = db.get(User, rotation.user_id)
+        if user is None:
+            raise refresh_service.InvalidRefresh()
+    except refresh_service.ReuseDetected:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "You were signed out for your safety. Please sign in again.",
+            headers={"set-cookie": _cookie_header("", 0)},
+        ) from None
+    except refresh_service.InvalidRefresh:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "Your session has ended. Please sign in again.",
+            headers={"set-cookie": _cookie_header("", 0)},
+        ) from None
+    if rotation.new_token:
+        response.headers.append("set-cookie", _cookie_header(rotation.new_token, settings.refresh_token_days * 86400))
+    return TokenOut(access_token=create_access_token(user.id, session_start=int(rotation.session_start.timestamp())))
 
 
 @router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
-def logout(creds: HTTPAuthorizationCredentials | None = Depends(bearer), r: redis.Redis = Depends(get_redis)):
-    """End THIS login for real: the token stops working everywhere, not just in this browser.
-    Always succeeds (a missing or already-dead token is fine), so signing out never gets stuck."""
+def logout(
+    request: Request,
+    response: Response,
+    creds: HTTPAuthorizationCredentials | None = Depends(bearer),
+    r: redis.Redis = Depends(get_redis),
+    db: Session = Depends(get_db),
+):
+    """End THIS sign-in for real: the cookie's family is cancelled and the access token is denied, so copies stop
+    working too. Always succeeds (a missing or already-dead token is fine), so signing out never gets stuck."""
     claims = decode_token(creds.credentials) if creds else None
     if claims:
         session_service.revoke(r, claims)
+    cookie = request.cookies.get(settings.refresh_cookie_name)
+    if cookie:
+        refresh_service.revoke_token(db, cookie)
+    response.headers.append("set-cookie", _cookie_header("", 0))
 
 
 @router.get("/me", response_model=UserOut)
@@ -144,7 +208,7 @@ def otp_request(body: OtpRequest, r: redis.Redis = Depends(get_redis)):
 
 
 @router.post("/auth/otp/verify", response_model=TokenOut, dependencies=[Depends(limit_otp_verify_per_phone)])
-def otp_verify(body: OtpVerify, db: Session = Depends(get_db), r: redis.Redis = Depends(get_redis)):
+def otp_verify(body: OtpVerify, response: Response, db: Session = Depends(get_db), r: redis.Redis = Depends(get_redis)):
     who = body.identity
     bad = HTTPException(status.HTTP_401_UNAUTHORIZED, "Wrong or expired code")
     try:
@@ -177,4 +241,30 @@ def otp_verify(body: OtpVerify, db: Session = Depends(get_db), r: redis.Redis = 
         except IntegrityError:  # two first-time verifies racing
             db.rollback()
             user = required(db.scalar(select(User).where(column == who)), "user")
-    return TokenOut(access_token=create_access_token(user.id))
+    return _start_session(db, response, user)
+
+
+@router.post("/auth/google", response_model=TokenOut, dependencies=[Depends(limit_google_per_address)])
+def google_sign_in(body: GoogleSignIn, response: Response, db: Session = Depends(get_db)):
+    """Sign in (or sign up) with a Google ID token. We verify it ourselves (see app/services/google_auth.py)."""
+    if not google_auth.enabled():
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Google sign-in isn't set up on this server")
+    try:
+        who = google_auth.verify(body.credential)
+    except google_auth.InvalidGoogleToken:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "Google sign-in could not be checked. Please try again."
+        ) from None
+    user = db.scalar(select(User).where(User.email == who.email))
+    if user is not None and user.is_admin:
+        # Same rule as codes sent to an inbox: a third party's word is weaker than a password, so admins use the password.
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin accounts must sign in with a password")
+    if user is None:
+        user = User(email=who.email, password_hash=hash_password(secrets.token_urlsafe(32)))  # unguessable: Google only
+        db.add(user)
+        try:
+            db.commit()
+        except IntegrityError:  # two first-time sign-ins racing
+            db.rollback()
+            user = required(db.scalar(select(User).where(User.email == who.email)), "user")
+    return _start_session(db, response, user)

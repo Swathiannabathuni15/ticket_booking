@@ -1,15 +1,17 @@
-import { useState, type FormEvent } from "react";
-import { api, type OtpSent, type OtpTarget } from "../api";
+import { useEffect, useState, type FormEvent } from "react";
+import { api, ApiError, type OtpSent, type OtpTarget } from "../api";
 import { useAuth } from "../auth";
+import Captcha from "../components/Captcha";
+import GoogleButton from "../components/GoogleButton";
 import { ErrorBanner } from "../components/ui";
 import { errText } from "../hooks";
 
 type Step = "start" | "email" | "emailcode" | "otp";
 
 /** "Get Started" sign-in window: mobile number + code (SMS), email + code, or email
- *  + password. Google / Apple need OAuth keys: shown but disabled. */
+ *  + password. Google needs GOOGLE_CLIENT_ID on the server. */
 export default function AuthModal({ onClose }: { onClose: () => void }) {
-  const { loginWithPassword, signupWithPassword, loginWithOtp } = useAuth();
+  const { loginWithPassword, signupWithPassword, loginWithOtp, loginWithGoogle } = useAuth();
   const [step, setStep] = useState<Step>("start");
   const [signup, setSignup] = useState(false);
   const [email, setEmail] = useState("");
@@ -20,6 +22,12 @@ export default function AuthModal({ onClose }: { onClose: () => void }) {
   const [sent, setSent] = useState<OtpSent | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // After a few wrong passwords the server asks for a captcha (HTTP 428): show the widget and send its token.
+  const [captchaKey, setCaptchaKey] = useState<string | null>(null);
+  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
+  const [googleId, setGoogleId] = useState<string | null>(null);   // set when the server has Google sign-in switched on
+  useEffect(() => { api.config().then((c) => setGoogleId(c.google_client_id)).catch(() => {}); }, []);
+  const [captchaRound, setCaptchaRound] = useState(0);   // bump to draw a fresh widget (a token works only once)
 
   async function run(fn: () => Promise<void>) {
     setBusy(true); setError(null);
@@ -29,7 +37,23 @@ export default function AuthModal({ onClose }: { onClose: () => void }) {
   const digits = phone.replace(/\D/g, "");
   const phoneOk = /^\d{10}$/.test(digits);
 
-  const submitPassword = (e: FormEvent) => { e.preventDefault(); run(() => (signup ? signupWithPassword : loginWithPassword)(email, password)); };
+  const submitPassword = (e: FormEvent) => {
+    e.preventDefault();
+    run(async () => {
+      if (signup) return signupWithPassword(email, password);
+      try {
+        await loginWithPassword(email, password, captchaToken ?? undefined);
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "captcha_required") {
+          const cfg = await api.config().catch(() => null);
+          setCaptchaKey(cfg?.captcha_site_key ?? null);
+          setCaptchaToken(null);
+          setCaptchaRound((n) => n + 1);   // the used token is dead: ask for a new one
+        }
+        throw err;
+      }
+    });
+  };
   const sendCode = (t: OtpTarget) => run(async () => {
     setSent(await api.otpRequest(t)); setTarget(t); setCode(""); setStep("otp");
   });
@@ -48,13 +72,14 @@ export default function AuthModal({ onClose }: { onClose: () => void }) {
 
         {step === "start" && (
           <>
-            <button className="provider" disabled title="Needs a Google OAuth client ID - not configured in this demo">
-              <span className="g">G</span> Continue with Google <small>(not set up)</small>
-            </button>
+            {googleId ? (
+              <GoogleButton clientId={googleId} onCredential={(c) => run(() => loginWithGoogle(c))} onError={setError} />
+            ) : (
+              <button className="provider" disabled title="Set GOOGLE_CLIENT_ID on the server to turn this on">
+                <span className="g">G</span> Continue with Google <small>(not set up)</small>
+              </button>
+            )}
             <button className="provider" onClick={() => setStep("email")}>✉ Continue with Email</button>
-            <button className="provider" disabled title="Needs an Apple developer account - not configured in this demo">
-              <span></span> Continue with Apple <small>(not set up)</small>
-            </button>
             <div className="or">OR</div>
             <form className="phone-row" onSubmit={(e) => { e.preventDefault(); if (phoneOk) sendCode({ phone: "+91" + digits }); }}>
               <span className="cc">🇮🇳 +91</span>
@@ -70,7 +95,8 @@ export default function AuthModal({ onClose }: { onClose: () => void }) {
             <label>Email<input type="email" required autoFocus autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} /></label>
             <label>Password<input type="password" required minLength={8} autoComplete={signup ? "new-password" : "current-password"}
               value={password} onChange={(e) => setPassword(e.target.value)} /></label>
-            <button className="primary big full" disabled={busy}>{busy ? "Please wait..." : signup ? "Sign up" : "Log in"}</button>
+            {!signup && captchaKey && <Captcha key={captchaRound} siteKey={captchaKey} onToken={setCaptchaToken} />}
+            <button className="primary big full" disabled={busy || (!signup && !!captchaKey && !captchaToken)}>{busy ? "Please wait..." : signup ? "Sign up" : "Log in"}</button>
             <p className="muted center">
               {signup ? "Have an account? " : "New here? "}
               <button type="button" className="link" onClick={() => { setSignup(!signup); setError(null); }}>{signup ? "Log in" : "Create an account"}</button>

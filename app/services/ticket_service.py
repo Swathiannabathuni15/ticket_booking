@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import required
 from app.models import Booking
-from app.schemas import CheckInOut, TicketOut, TicketPublicOut
+from app.schemas import BookingSnackOut, CheckInOut, TicketOut, TicketPublicOut
 
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 ENTRY_OPENS_BEFORE = timedelta(hours=3)  # staff can admit from 3 hours before the show...
@@ -129,6 +129,8 @@ def owner_view(booking: Booking) -> TicketOut:
         ends_at=ends_at(booking),
         seat_labels=p.seat_labels,
         total_cents=booking.total_cents,
+        discount_cents=booking.discount_cents,
+        snacks=[BookingSnackOut.model_validate(x) for x in booking.snacks],
         checked_in_at=p.checked_in_at,
         directions_url=directions_url(p.theatre_name, p.city),
     )

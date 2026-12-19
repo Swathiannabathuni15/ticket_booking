@@ -4,9 +4,11 @@ import { api, ApiError, money, uuid, when, type Booking, type PayMethod } from "
 import { useAuth } from "../auth";
 import { payWithRazorpay } from "../razorpay";
 import { TheatreMap } from "../components/Directions";
+import Extras from "../components/Extras";
 import ReminderOptIn from "../components/ReminderOptIn";
 import { ErrorBanner, Loading, Notice, StatusBadge } from "../components/ui";
 import { errText, mmss, useCountdown, useLoad } from "../hooks";
+import { watchMe } from "../live";
 
 // One UUID per payment ATTEMPT, saved in the browser. If the connection drops,
 // the phone sleeps, or the page reloads, the next click re-sends the SAME key,
@@ -47,12 +49,14 @@ export default function CheckoutPage() {
 
   useEffect(() => { if (left === 0) reload(); }, [left, reload]);
 
-  // The bank's confirmation arrives by webhook, not in our reply: keep checking.
+  // The bank's confirmation arrives by webhook, not in our reply. The server pushes "your booking changed"
+  // the moment it is confirmed; the slow check is a safety net (the push can be missed, e.g. Redis down).
   useEffect(() => {
     if (!processing) return;
-    const t = setInterval(() => { reload(); }, 2000);
-    return () => clearInterval(t);
-  }, [processing, reload]);
+    const stop = watchMe((e) => { if (e.type === "booking" && e.booking_id === id) reload(); }, reload);
+    const t = setInterval(() => { reload(); }, 10000);
+    return () => { clearInterval(t); stop(); };
+  }, [processing, reload, id]);
   useEffect(() => { if (booking?.payment_status === "paid") forgetKey(id); }, [booking?.payment_status, id]);
 
   function update(b: Booking) {
@@ -114,7 +118,15 @@ export default function CheckoutPage() {
       <h3>{booking.movie_title}</h3>
       <p className="muted">{when(booking.starts_at)}</p>
       <p>Seats: <strong>{booking.seat_labels.join(", ")}</strong></p>
+      {(booking.snacks_cents > 0 || booking.discount_cents > 0) && (
+        <ul className="breakdown small">
+          <li><span>Tickets</span><span>{money(booking.total_cents - booking.snacks_cents + booking.discount_cents)}</span></li>
+          {booking.snacks.map((x) => <li key={x.name}><span>{x.qty} × {x.name}</span><span>{money(x.qty * x.unit_price_cents)}</span></li>)}
+          {booking.discount_cents > 0 && <li className="saving"><span>Offer {booking.coupon_code}</span><span>- {money(booking.discount_cents)}</span></li>}
+        </ul>
+      )}
       <p className="total">{money(booking.total_cents)} <StatusBadge status={booking.status} /></p>
+      {booking.status === "pending_payment" && !processing && <Extras booking={booking} onChange={update} />}
 
       {processing && (
         <Notice>

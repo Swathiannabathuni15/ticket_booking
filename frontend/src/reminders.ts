@@ -1,6 +1,6 @@
 import type { Booking } from "./api";
 
-export const REMINDER_MINUTES = 15;
+export const REMINDER_MINUTES = 10;
 const KEY = "reminder-dismissed";
 
 /** Paid bookings whose show starts within the next `REMINDER_MINUTES` minutes

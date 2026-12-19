@@ -36,7 +36,6 @@ def test_logout_stops_the_token_working_everywhere(client):
     assert client.get("/me", headers=_bearer(token)).status_code == 200
     assert client.post("/auth/logout", headers=_bearer(token)).status_code == 204
     assert client.get("/me", headers=_bearer(token)).status_code == 401  # a COPY of the token is dead too
-    assert client.post("/auth/refresh", headers=_bearer(token)).status_code == 401
     # other sign-ins of the same person are untouched
     other = client.post("/auth/login", json={"email": "a@example.com", "password": "password123"}).json()[
         "access_token"
@@ -65,23 +64,6 @@ def test_a_logged_out_token_is_also_ignored_by_public_pages(client):
     )  # now just "someone's"
 
 
-def test_refresh_keeps_the_original_start_time(client):
-    token = _login(client)
-    started = decode_token(token)["sst"]
-    new = client.post("/auth/refresh", headers=_bearer(token)).json()["access_token"]
-    assert decode_token(new)["sst"] == started and decode_token(new)["jti"] != decode_token(token)["jti"]
-
-
-def test_a_session_cannot_be_renewed_forever(client):
-    _login(client)
-    uid = client.get("/me", headers=_bearer(_login(client))).json()["id"]
-    old_start = int(time.time()) - (settings.max_session_days + 1) * 86400
-    stale = create_access_token(uid, session_start=old_start)  # valid token, but the login is too old
-    assert client.get("/me", headers=_bearer(stale)).status_code == 200  # it still WORKS until it expires...
-    r = client.post("/auth/refresh", headers=_bearer(stale))
-    assert r.status_code == 401 and "too old" in r.json()["detail"]  # ...but cannot be extended
-
-
 def test_tokens_made_before_this_feature_still_work(client):
     """No jti / sst claim: cannot be revoked, but must not break existing logins."""
     uid = client.get("/me", headers=_bearer(_login(client))).json()["id"]
@@ -89,7 +71,6 @@ def test_tokens_made_before_this_feature_still_work(client):
         {"sub": str(uid), "exp": int(time.time()) + 600}, settings.jwt_secret, algorithm=settings.jwt_algorithm
     )
     assert client.get("/me", headers=_bearer(old)).status_code == 200
-    assert client.post("/auth/refresh", headers=_bearer(old)).status_code == 200
 
 
 def test_when_redis_is_down_logins_still_work_and_logout_does_not_crash(client):
@@ -109,10 +90,20 @@ def test_when_redis_is_down_logins_still_work_and_logout_does_not_crash(client):
 
 def test_config_tells_the_website_whether_test_cards_exist(client):
     settings.gateway_allow_test_methods = True
-    assert client.get("/config").json() == {"test_cards": True, "payment_provider": "simulated"}
+    assert client.get("/config").json() == {
+        "test_cards": True,
+        "payment_provider": "simulated",
+        "captcha_site_key": None,
+        "google_client_id": None,
+    }
     settings.gateway_allow_test_methods = False
     try:
-        assert client.get("/config").json() == {"test_cards": False, "payment_provider": "simulated"}
+        assert client.get("/config").json() == {
+            "test_cards": False,
+            "payment_provider": "simulated",
+            "captcha_site_key": None,
+            "google_client_id": None,
+        }
     finally:
         settings.gateway_allow_test_methods = True
 

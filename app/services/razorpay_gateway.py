@@ -96,8 +96,17 @@ def fetch_payment(payment_id: str) -> dict:
     return _request("GET", f"/payments/{payment_id}")
 
 
-def refund(payment_id: str, amount_paise: int) -> dict:
-    return _request("POST", f"/payments/{payment_id}/refund", {"amount": amount_paise})
+def refund(payment_id: str, amount_paise: int, notes: dict[str, str] | None = None) -> dict:
+    """Refund (all or part of) a payment. `notes` is our own tag, so we can later find THIS refund again."""
+    body: dict = {"amount": amount_paise}
+    if notes:
+        body["notes"] = notes
+    return _request("POST", f"/payments/{payment_id}/refund", body)
+
+
+def payment_refunds(payment_id: str) -> list[dict]:
+    """The refunds already made on a payment (each with the notes we sent)."""
+    return _request("GET", f"/payments/{payment_id}/refunds").get("items", [])
 
 
 # ---- signatures -----------------------------------------------------------

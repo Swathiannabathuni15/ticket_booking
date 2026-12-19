@@ -28,12 +28,14 @@ from datetime import UTC, date, datetime
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
     Index,
     Numeric,
     String,
+    Text,
     UniqueConstraint,
     text,
 )
@@ -71,11 +73,98 @@ class Movie(Base):
     rating: Mapped[float | None] = mapped_column(Numeric(3, 1), nullable=True)
     # Not set = already showing. A date in the future = "coming soon" (not bookable yet).
     release_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # The movie page: a short story, the main cast [{"name", "character"}] and the YouTube id of the trailer.
+    overview: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cast_json: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
+    trailer_youtube_id: Mapped[str | None] = mapped_column(String(20), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     @property
     def status(self) -> str:
         return "coming_soon" if self.release_date and self.release_date > date.today() else "now_showing"
+
+
+class Coupon(Base):
+    """An offer code. kind "percent": `value` is a percentage (capped by max_discount_cents); kind "flat": `value`
+    is an amount in cents. It applies to the SEAT total only (not food) and never takes a booking below Rs 1."""
+
+    __tablename__ = "coupons"
+    __table_args__ = (CheckConstraint("kind IN ('percent', 'flat')", name="ck_coupon_kind"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(40), unique=True)  # always upper case
+    description: Mapped[str] = mapped_column(String(200), default="", server_default="")
+    kind: Mapped[str] = mapped_column(String(10))
+    value: Mapped[int] = mapped_column()
+    max_discount_cents: Mapped[int | None] = mapped_column(nullable=True)
+    min_order_cents: Mapped[int] = mapped_column(default=0, server_default="0")
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    max_uses: Mapped[int | None] = mapped_column(nullable=True)  # in total, across everyone
+    per_user_limit: Mapped[int] = mapped_column(default=1, server_default="1")
+    active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CouponRedemption(Base):
+    """A coupon used on a booking. UNIQUE booking_id: one coupon per booking. A use counts only while the booking is
+    not cancelled, so an abandoned or cancelled booking gives the use back."""
+
+    __tablename__ = "coupon_redemptions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    coupon_id: Mapped[int] = mapped_column(ForeignKey("coupons.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    booking_id: Mapped[int] = mapped_column(ForeignKey("bookings.id", ondelete="CASCADE"), unique=True)
+    amount_cents: Mapped[int] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SnackItem(Base):
+    """A food or drink item the cinema sells with a ticket."""
+
+    __tablename__ = "snack_items"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    description: Mapped[str] = mapped_column(String(200), default="", server_default="")
+    price_cents: Mapped[int] = mapped_column()
+    active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class BookingSnack(Base):
+    """One line of food on a booking. The name and price are COPIED at order time, so changing the menu later never
+    changes what someone already bought."""
+
+    __tablename__ = "booking_snacks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    booking_id: Mapped[int] = mapped_column(ForeignKey("bookings.id", ondelete="CASCADE"), index=True)
+    snack_id: Mapped[int | None] = mapped_column(ForeignKey("snack_items.id", ondelete="SET NULL"), nullable=True)
+    name: Mapped[str] = mapped_column(String(100))
+    unit_price_cents: Mapped[int] = mapped_column()
+    qty: Mapped[int] = mapped_column()
+
+
+class Review(Base):
+    """One person's star rating (and optional words) for one movie. UNIQUE (movie, user): a second review from the
+    same person replaces the first. Only someone who has a paid booking for a show of that movie that has already
+    started can write one (see app/routers/reviews.py), so reviews come from people who could have watched it."""
+
+    __tablename__ = "reviews"
+    __table_args__ = (
+        UniqueConstraint("movie_id", "user_id", name="uq_review_movie_user"),
+        CheckConstraint("stars BETWEEN 1 AND 5", name="ck_review_stars"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    movie_id: Mapped[int] = mapped_column(ForeignKey("movies.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    stars: Mapped[int] = mapped_column()
+    body: Mapped[str] = mapped_column("text", String(1000), default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class Theatre(Base):
@@ -223,8 +312,15 @@ class Booking(Base):
     ticket_code: Mapped[str | None] = mapped_column(String(16), unique=True, index=True, nullable=True)
     checked_in_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     confirmation_emailed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reminder_emailed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Extras added at checkout (app/services/offers_service.py). The total to pay is
+    # seat prices + snacks_cents - discount_cents, and it is fixed once a payment attempt exists.
+    discount_cents: Mapped[int] = mapped_column(default=0, server_default="0")
+    coupon_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    snacks_cents: Mapped[int] = mapped_column(default=0, server_default="0")
 
     seats: Mapped[list["BookingSeat"]] = relationship(back_populates="booking")
+    snacks: Mapped[list["BookingSnack"]] = relationship(order_by="BookingSnack.id", cascade="all, delete-orphan")
 
     showtime: Mapped[Showtime] = relationship()
     attempts: Mapped[list["PaymentAttempt"]] = relationship(order_by="PaymentAttempt.id")
@@ -243,8 +339,13 @@ class Booking(Base):
         return "unpaid"
 
     @property
-    def total_cents(self) -> int:
+    def seats_cents(self) -> int:
         return sum(int(round(float(s.showtime_seat.price) * 100)) for s in self.seats)
+
+    @property
+    def total_cents(self) -> int:
+        """What the customer pays: seats + food - coupon. (split_service.booking_total_cents is the same sum from SQL.)"""
+        return self.seats_cents + self.snacks_cents - self.discount_cents
 
     @property
     def seat_labels(self) -> list[str]:
@@ -357,6 +458,11 @@ class SplitShare(Base):
     status: Mapped[str] = mapped_column(String(20), default="unpaid")
     nonce: Mapped[str] = mapped_column(String(32))
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Real payments (Razorpay): the order made for this share (saved BEFORE the friend sees the payment
+    # window, UNIQUE so an order belongs to exactly one share) and the payment that settled it.
+    provider: Mapped[str] = mapped_column(String(20), default="simulated", server_default="simulated")
+    gateway_order_id: Mapped[str | None] = mapped_column(String(60), unique=True, nullable=True)
+    gateway_payment_id: Mapped[str | None] = mapped_column(String(60), nullable=True)
 
     split: Mapped[BillSplit] = relationship(back_populates="shares")
 
@@ -365,16 +471,26 @@ class LedgerEntry(Base):
     """The fake ledger: one row per money movement on a share. UNIQUE
     (share_id, kind) is the database backstop against charging a share twice,
     the same pattern as payments.booking_id.
-    kind: payment | refund
+    kind: payment | refund | reimburse
+      payment   - a friend paid their share
+      refund    - a paid share is given back to the friend (split or booking cancelled)
+      reimburse - after the show starts, the booker's card is refunded what friends paid, so the booker
+                  ends up paying only their own part
+    `gateway_done` is False while a REAL money movement (a Razorpay refund) is still to be made or confirmed;
+    the sweeper (split_service.process_pending_ledger) finishes those.
     """
 
     __tablename__ = "ledger_entries"
-    __table_args__ = (UniqueConstraint("share_id", "kind", name="uq_ledger_share_kind"),)
+    __table_args__ = (
+        UniqueConstraint("share_id", "kind", name="uq_ledger_share_kind"),
+        Index("ix_ledger_gateway_pending", "id", postgresql_where=text("gateway_done = false")),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     share_id: Mapped[int] = mapped_column(ForeignKey("split_shares.id"), index=True)
     kind: Mapped[str] = mapped_column(String(20))
     amount_cents: Mapped[int] = mapped_column()
+    gateway_done: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -408,6 +524,12 @@ class PaymentAttempt(Base):
     # The bank's payment id ("pay_..." for Razorpay), set when the money moved. Used to refund.
     charge_id: Mapped[str | None] = mapped_column(String(60), nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # For a "refunded" attempt: when the bank confirmed the money was returned. Still empty after a few minutes
+    # means the refund is stuck: the admin "Refunds" page lists those. (refund_failures counts the tries that failed.)
+    refund_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    refund_settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    refund_failures: Mapped[int] = mapped_column(default=0, server_default="0")
+    refund_error: Mapped[str | None] = mapped_column(String(200), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -466,6 +588,25 @@ class ReminderSent(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     booking_id: Mapped[int] = mapped_column(ForeignKey("bookings.id"), unique=True)
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RefreshToken(Base):
+    """One sign-in's long-lived "renewal ticket" (the cookie value). Only its HASH is stored, so a database leak
+    does not hand out sessions. Every use swaps it for a new one in the same `family_id` (one family = one sign-in
+    on one device); using an OLD one again means it was copied, so the whole family is cancelled.
+    See app/services/refresh_service.py."""
+
+    __tablename__ = "refresh_tokens"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    family_id: Mapped[str] = mapped_column(String(32), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    session_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))  # when the person really signed in
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class PricingRule(Base):

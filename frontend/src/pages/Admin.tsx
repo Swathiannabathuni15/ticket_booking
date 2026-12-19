@@ -2,7 +2,9 @@ import { useState, type FormEvent } from "react";
 import { api, money, when } from "../api";
 import CheckInDesk from "./admin/CheckIn";
 import Dashboard from "./admin/Dashboard";
+import Offers from "./admin/Offers";
 import Pricing from "./admin/Pricing";
+import Refunds from "./admin/Refunds";
 import { ErrorBanner, Notice, StatusBadge } from "../components/ui";
 import { errText, useLoad } from "../hooks";
 
@@ -13,9 +15,9 @@ function seatTypes(layout: unknown[]): string[] {
   return [...types];
 }
 
-type Tab = "dashboard" | "pricing" | "showtime" | "bookings" | "checkin";
+type Tab = "dashboard" | "pricing" | "showtime" | "bookings" | "checkin" | "refunds" | "offers";
 const TABS: [Tab, string][] = [
-  ["dashboard", "Dashboard"], ["pricing", "Pricing"], ["showtime", "Create showtime"], ["bookings", "Bookings"], ["checkin", "Check-in"],
+  ["dashboard", "Dashboard"], ["pricing", "Pricing"], ["showtime", "Create showtime"], ["bookings", "Bookings"], ["checkin", "Check-in"], ["refunds", "Refunds"], ["offers", "Offers & food"],
 ];
 
 export default function AdminPage() {
@@ -33,6 +35,8 @@ export default function AdminPage() {
       {tab === "showtime" && <ShowtimeForm />}
       {tab === "bookings" && <Bookings />}
       {tab === "checkin" && <CheckInDesk />}
+      {tab === "refunds" && <Refunds />}
+      {tab === "offers" && <Offers />}
     </>
   );
 }

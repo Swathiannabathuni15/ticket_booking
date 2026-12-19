@@ -33,7 +33,7 @@ import httpx
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 EMAIL = os.environ.get("ADMIN_EMAIL", "admin@demo-cinema.com")
 PASSWORD = os.environ.get("ADMIN_PASSWORD") or "demo-password-1"  # set ADMIN_PASSWORD for any public server
-ALLOWED_FIELDS = ("poster_url", "duration_minutes", "genre", "rating")
+ALLOWED_FIELDS = ("poster_url", "duration_minutes", "genre", "rating", "overview", "cast", "trailer_youtube_id")
 # A poster link in a result file may only point at TMDB's image server.
 ALLOWED_POSTER_HOSTS = ("https://image.tmdb.org/",)
 

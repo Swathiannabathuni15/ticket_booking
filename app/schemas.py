@@ -18,6 +18,10 @@ class Credentials(BaseModel):
     password: str = Field(min_length=8, max_length=128)
 
 
+class LoginIn(Credentials):
+    captcha_token: str | None = Field(default=None, max_length=4096)  # from the captcha widget, once one is asked for
+
+
 class TokenOut(BaseModel):
     access_token: str
     token_type: str = "bearer"  # noqa: S105 (the OAuth word, not a secret)
@@ -65,6 +69,10 @@ class OtpVerify(_OtpTarget):
     code: str = Field(pattern=r"^[0-9]{6}$")
 
 
+class GoogleSignIn(BaseModel):
+    credential: str = Field(min_length=20, max_length=4096)  # the ID token Google gave the browser
+
+
 class MovieCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     duration_minutes: int = Field(gt=0, le=600)
@@ -85,6 +93,16 @@ class MovieUpdate(BaseModel):
     language: str | None = Field(default=None, max_length=50)
     rating: float | None = Field(default=None, ge=0, le=10)
     release_date: date | None = None
+    overview: str | None = Field(default=None, max_length=3000)
+    trailer_youtube_id: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9_-]{11}$"
+    )  # only the id: we build the link
+    cast: list["CastMember"] | None = Field(default=None, max_length=20)
+
+
+class CastMember(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    character: str = Field(default="", max_length=100)
 
 
 class MovieOut(BaseModel):
@@ -98,6 +116,38 @@ class MovieOut(BaseModel):
     rating: float | None = None
     release_date: date | None = None
     status: str = "now_showing"  # now_showing | coming_soon
+
+
+class MovieDetailOut(MovieOut):
+    """The movie page: the list fields plus the story, cast, trailer and what viewers think."""
+
+    overview: str | None = None
+    cast: list[CastMember] = []
+    trailer_youtube_id: str | None = None
+    viewer_rating: float | None = None  # average stars (1-5) from our own reviews
+    review_count: int = 0
+
+
+class ReviewIn(BaseModel):
+    stars: int = Field(ge=1, le=5)
+    text: str = Field(default="", max_length=1000)
+
+
+class ReviewOut(BaseModel):
+    id: int
+    stars: int
+    text: str
+    author: str  # masked: "gi***", never a full email
+    created_at: datetime
+    mine: bool = False
+
+
+class ReviewsOut(BaseModel):
+    average: float | None
+    count: int
+    can_review: bool  # signed in AND has watched it
+    mine: ReviewOut | None
+    items: list[ReviewOut]
 
 
 class TheatreCreate(BaseModel):
@@ -182,9 +232,20 @@ class BookingCreate(BaseModel):
     _no_duplicates = field_validator("seat_ids")(_no_duplicate_seats)
 
 
+class BookingSnackOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    name: str
+    unit_price_cents: int
+    qty: int
+
+
 class BookingOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
+    discount_cents: int = 0
+    coupon_code: str | None = None
+    snacks_cents: int = 0
+    snacks: list[BookingSnackOut] = []
     showtime_id: int
     seat_ids: list[int]
     seat_labels: list[str]
@@ -220,6 +281,17 @@ class RazorpayOrderOut(BaseModel):
     currency: str
     booking_id: int
     name: str  # shown at the top of the window
+    description: str
+
+
+class ShareOrderOut(BaseModel):
+    """What a friend's page needs to open the Razorpay window for their share."""
+
+    key_id: str
+    order_id: str
+    amount: int
+    currency: str
+    name: str
     description: str
 
 
@@ -346,6 +418,8 @@ class TicketOut(BaseModel):
     ends_at: datetime
     seat_labels: list[str]
     total_cents: int
+    discount_cents: int = 0
+    snacks: list[BookingSnackOut] = []
     checked_in_at: datetime | None = None
     directions_url: str
 
@@ -462,3 +536,119 @@ class DashboardOut(BaseModel):
     per_day: list[DayStat]
     shows: list[ShowStat]
     top_movies: list[MovieStat]
+
+
+class StuckPaymentRefundOut(BaseModel):
+    attempt_id: int
+    booking_id: int
+    user_email: str | None
+    amount_cents: int
+    provider: str
+    charge_id: str | None
+    reason: str | None
+    failures: int
+    last_error: str | None
+    since: datetime
+
+
+class StuckSplitRefundOut(BaseModel):
+    entry_id: int
+    kind: str  # refund (a friend gets their share back) or reimburse (the booker is repaid)
+    share_id: int
+    amount_cents: int
+    since: datetime
+
+
+class StuckRefundsOut(BaseModel):
+    threshold_minutes: int
+    payments: list[StuckPaymentRefundOut]
+    split_money: list[StuckSplitRefundOut]
+
+
+class RetryRefundOut(BaseModel):
+    result: str  # refunded | already_refunded | failed
+
+
+# ---- offers and food -------------------------------------------------------------------------------------------
+
+
+class SnackOrderIn(BaseModel):
+    snack_id: int
+    qty: int = Field(ge=1, le=10)
+
+
+class ExtrasIn(BaseModel):
+    """What to put on a booking at checkout. Replaces whatever was there; send nothing to clear it."""
+
+    coupon_code: str | None = Field(default=None, max_length=40)
+    snacks: list[SnackOrderIn] = Field(default_factory=list, max_length=10)
+
+    @field_validator("snacks")
+    @classmethod
+    def _no_repeated_item(cls, v: list[SnackOrderIn]) -> list[SnackOrderIn]:
+        if len({s.snack_id for s in v}) != len(v):
+            raise ValueError("List each food item once, with its quantity")
+        return v
+
+
+class CouponCheckIn(BaseModel):
+    booking_id: int
+    code: str = Field(min_length=1, max_length=40)
+
+
+class CouponCheckOut(BaseModel):
+    code: str
+    description: str
+    discount_cents: int
+
+
+class SnackOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    name: str
+    description: str
+    price_cents: int
+
+
+class SnackIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    description: str = Field(default="", max_length=200)
+    price_cents: int = Field(gt=0, le=1_000_000)
+    active: bool = True
+
+
+class SnackAdminOut(SnackOut):
+    active: bool
+
+
+class CouponIn(BaseModel):
+    code: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9_-]+$")
+    description: str = Field(default="", max_length=200)
+    kind: str = Field(pattern=r"^(percent|flat)$")
+    value: int = Field(gt=0, le=10_000_000)
+    max_discount_cents: int | None = Field(default=None, gt=0)
+    min_order_cents: int = Field(default=0, ge=0)
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    max_uses: int | None = Field(default=None, gt=0)
+    per_user_limit: int = Field(default=1, ge=1, le=100)
+    active: bool = True
+
+    @field_validator("code")
+    @classmethod
+    def _upper(cls, v: str) -> str:
+        return v.upper()
+
+    @model_validator(mode="after")
+    def _sane(self):
+        if self.kind == "percent" and self.value > 100:
+            raise ValueError("A percentage cannot be more than 100")
+        if self.valid_from and self.valid_until and self.valid_until <= self.valid_from:
+            raise ValueError("The end time must be after the start time")
+        return self
+
+
+class CouponOut(CouponIn):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    used: int = 0  # bookings that currently use it

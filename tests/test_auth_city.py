@@ -105,21 +105,28 @@ def test_get_single_showtime(client):
     assert client.get("/showtimes/99999").status_code == 404
 
 
-def test_session_is_long_and_can_be_refreshed(client):
+def test_session_is_short_but_the_cookie_keeps_it_alive(client):
+    """The access token lasts minutes; the HttpOnly refresh cookie renews it (more in test_refresh_tokens.py)."""
     from datetime import datetime
 
     import jwt
 
-    h = signup_and_login(client, "stay@example.com")
-    r = client.post("/auth/refresh", headers=h)
+    client.post("/auth/signup", json={"email": "stay@example.com", "password": "password123"})
+    login = client.post("/api/v1/auth/login", json={"email": "stay@example.com", "password": "password123"})
+    exp = jwt.decode(login.json()["access_token"], options={"verify_signature": False})["exp"]
+    assert (datetime.fromtimestamp(exp, UTC) - datetime.now(UTC)).total_seconds() <= 15 * 60 + 5
+    r = client.post("/api/v1/auth/refresh", headers={"X-CSRF-Protection": "1"})
     assert r.status_code == 200
-    token = r.json()["access_token"]
-    assert client.get("/me", headers={"Authorization": f"Bearer {token}"}).status_code == 200
-    exp = jwt.decode(token, options={"verify_signature": False})["exp"]
-    days = (datetime.fromtimestamp(exp, UTC) - datetime.now(UTC)).days
-    assert 28 <= days <= 30  # about a month
-    assert client.post("/auth/refresh").status_code == 401  # no token, no refresh
-    assert client.post("/auth/refresh", headers={"Authorization": "Bearer junk"}).status_code == 401
+    assert client.get("/me", headers={"Authorization": f"Bearer {r.json()['access_token']}"}).status_code == 200
+    # no cookie, no refresh; and an access token alone cannot be swapped for a new one
+    client.cookies.clear()
+    assert client.post("/api/v1/auth/refresh", headers={"X-CSRF-Protection": "1"}).status_code == 401
+    assert (
+        client.post(
+            "/api/v1/auth/refresh", headers={"X-CSRF-Protection": "1", "Authorization": "Bearer junk"}
+        ).status_code
+        == 401
+    )
 
 
 def test_admin_can_update_a_movie_poster_but_others_cannot(client):

@@ -142,6 +142,33 @@ def _get(path, key, params=None):
         raise
 
 
+def details_from(detail):
+    """The movie-page fields from TMDB's /movie/{id}?append_to_response=credits,videos answer:
+    the story, the first 8 billed actors and the YouTube id of the best trailer (only YouTube ids are kept)."""
+    out = {}
+    overview = (detail.get("overview") or "").strip()
+    if overview:
+        out["overview"] = overview[:3000]
+    cast = [
+        {"name": c["name"][:100], "character": (c.get("character") or "")[:100]}
+        for c in sorted((detail.get("credits") or {}).get("cast") or [], key=lambda c: c.get("order", 999))
+        if c.get("name")
+    ][:8]
+    if cast:
+        out["cast"] = cast
+    videos = [
+        v
+        for v in (detail.get("videos") or {}).get("results") or []
+        if v.get("site") == "YouTube"
+        and v.get("type") == "Trailer"
+        and re.fullmatch(r"[A-Za-z0-9_-]{11}", v.get("key") or "")
+    ]
+    videos.sort(key=lambda v: (not v.get("official"), v.get("published_at") or ""), reverse=False)
+    if videos:
+        out["trailer_youtube_id"] = videos[0]["key"]
+    return out
+
+
 def lookup_movies(movies, key, log=print):
     """movies: [{id, title, language, genre?}] -> (found, unmatched_titles)"""
     found, unmatched = [], []
@@ -151,12 +178,13 @@ def lookup_movies(movies, key, log=print):
         if match is None:
             unmatched.append(m["title"])
             continue
-        detail = _get(f"/movie/{match['id']}", key)
+        detail = _get(f"/movie/{match['id']}", key, {"append_to_response": "credits,videos"})
         entry = {"id": m["id"], "title": m["title"], "poster_url": IMAGE_BASE + match["poster_path"]}
         if detail.get("runtime"):
             entry["duration_minutes"] = int(detail["runtime"])
         if not m.get("genre") and detail.get("genres"):
             entry["genre"] = "/".join(g["name"] for g in detail["genres"][:3])
+        entry.update(details_from(detail))
         if (match.get("vote_count") or 0) >= 20 and match.get("vote_average"):
             entry["rating"] = round(float(match["vote_average"]), 1)
         found.append(entry)

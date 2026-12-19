@@ -27,6 +27,7 @@ class FakeRazorpay:
         self.orders: dict[str, dict] = {}
         self.payments: dict[str, dict] = {}
         self.refunds: list[tuple[str, int]] = []
+        self.refund_log: list[tuple[str, int, dict]] = []
         self.down = False
         self.lock = threading.Lock()
 
@@ -41,13 +42,20 @@ class FakeRazorpay:
             if method == "GET" and path.endswith("/payments") and path.startswith("/orders/"):
                 oid = path.split("/")[2]
                 return {"items": [p for p in self.payments.values() if p["order_id"] == oid]}
+            if method == "GET" and path.endswith("/refunds"):
+                pid = path.split("/")[2]
+                return {"items": [{"notes": n} for p, _amount, n in self.refund_log if p == pid]}
             if method == "GET" and path.startswith("/payments/"):
                 return self.payments[path.split("/")[2]]
             if method == "POST" and path.endswith("/refund"):
                 pid = path.split("/")[2]
                 self.refunds.append((pid, json["amount"]))
-                self.payments[pid]["status"] = "refunded"
-                return {"id": "rfnd_1"}
+                self.refund_log.append((pid, json["amount"], json.get("notes", {})))
+                # a payment is "refunded" once it is refunded IN FULL
+                paid_back = sum(a for p, a, _n in self.refund_log if p == pid)
+                if paid_back >= self.payments[pid]["amount"]:
+                    self.payments[pid]["status"] = "refunded"
+                return {"id": f"rfnd_{len(self.refund_log)}"}
         raise AssertionError(f"unexpected Razorpay call {method} {path}")
 
     def pay(self, order_id, status="captured", amount=None) -> dict:
@@ -187,7 +195,12 @@ def test_the_fake_card_is_switched_off_when_razorpay_is_the_provider(client, ban
     assert r.status_code == 400
     assert client.get("/api/v1/bookings/me", headers=h).json()[0]["status"] == "pending_payment"
     cfg = client.get("/api/v1/config").json()
-    assert cfg == {"test_cards": False, "payment_provider": "razorpay"}
+    assert cfg == {
+        "test_cards": False,
+        "payment_provider": "razorpay",
+        "captcha_site_key": None,
+        "google_client_id": None,
+    }
 
 
 def test_a_pending_razorpay_attempt_is_unpaid_not_processing_and_does_not_block_expiry(client, db, bank):
@@ -446,6 +459,7 @@ def test_production_refuses_the_fake_bank_and_missing_razorpay_keys():
         cors_origin_regex="",
         gateway_allow_test_methods=False,
         public_base_url="https://t.example.com",
+        cookie_secure=True,
     )
     fake_bank = Settings(_env_file=None, **base).production_problems()
     assert any("simulated" in p and "free" in p for p in fake_bank)

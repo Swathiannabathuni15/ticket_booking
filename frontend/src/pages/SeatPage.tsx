@@ -10,9 +10,10 @@ import SmartPicks from "../components/SmartPicks";
 const Hall3D = lazy(() => import("../components/Hall3D"));
 import { ErrorBanner, Loading, Notice } from "../components/ui";
 import { errText, mmss, useCountdown } from "../hooks";
+import { throttle, watchShowtime } from "../live";
 
 const MAX_SEATS = 8;
-const POLL_MS = 4000;
+const POLL_MS = 20000;   // only a safety net now: seat changes arrive live (a hold that merely expires sends nothing)
 
 const deadlineKey = (id: number) => `hold-deadline:${id}`;
 function loadDeadline(id: number): number | null {
@@ -81,14 +82,16 @@ export default function SeatPage() {
     }
   }, [seats]);
 
-  // Live updates: poll while the tab is visible.
+  // Live updates: the server says "seats changed" and we reload the map; a slow poll covers anything missed.
   useEffect(() => {
     refresh();
     const t = setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
     const onVis = () => { if (!document.hidden) refresh(); };
     document.addEventListener("visibilitychange", onVis);
-    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); };
-  }, [refresh]);
+    const soon = throttle(() => { if (!document.hidden) refresh(); });
+    const stop = watchShowtime(showtimeId, () => soon.call(), refresh);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); soon.cancel(); stop(); };
+  }, [refresh, showtimeId]);
 
   useEffect(() => {
     api.showtime(showtimeId).then(setShowtime).catch(() => {});

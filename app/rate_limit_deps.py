@@ -9,10 +9,11 @@ can slow down BEFORE it is refused; a refusal (429) also has Retry-After.
 """
 
 import redis
-from fastapi import Depends, Response
+from fastapi import Depends, Request, Response
 
 from app.config import settings
 from app.deps import get_current_user
+from app.gateway_middleware import client_ip
 from app.models import User
 from app.observability import ApiError
 from app.redis_client import get_redis
@@ -50,6 +51,12 @@ def limit_otp_verify_per_phone(body: OtpVerify, response: Response, r: redis.Red
     _limit_identity(r, response, "otp-verify", body.identity, settings.rate_limit_login_per_window)
 
 
+def limit_google_per_address(request: Request, response: Response, r: redis.Redis = Depends(get_redis)) -> None:
+    """Google sign-in has no email in the request to count, so it is counted per network address (a generous cap:
+    Google has already vouched for the person, this only stops floods of junk tokens)."""
+    _limit(r, response, f"google:{client_ip(request.scope)}", settings.rate_limit_login_per_window * 3)
+
+
 def limit_payments_per_user(
     response: Response, user: User = Depends(get_current_user), r: redis.Redis = Depends(get_redis)
 ) -> None:
@@ -66,6 +73,12 @@ def limit_bookings_per_user(
     response: Response, user: User = Depends(get_current_user), r: redis.Redis = Depends(get_redis)
 ) -> None:
     _limit(r, response, f"booking:{user.id}", settings.rate_limit_booking_per_window)
+
+
+def limit_reviews_per_user(
+    response: Response, user: User = Depends(get_current_user), r: redis.Redis = Depends(get_redis)
+) -> None:
+    _limit(r, response, f"review:{user.id}", settings.rate_limit_review_per_window)
 
 
 def limit_agent_per_user(
