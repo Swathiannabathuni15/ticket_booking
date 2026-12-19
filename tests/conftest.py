@@ -38,7 +38,7 @@ def _schema():
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE pricing_rules, reminders_sent, push_subscriptions, webhook_events, gateway_charges, payment_attempts, ledger_entries, split_shares, "
+                "TRUNCATE booking_snacks, coupon_redemptions, snack_items, coupons, reviews, refresh_tokens, pricing_rules, reminders_sent, push_subscriptions, webhook_events, gateway_charges, payment_attempts, ledger_entries, split_shares, "
                 "bill_splits, payments, booking_seats, bookings, showtime_seats, showtimes, screens, theatres, "
                 "movies, users RESTART IDENTITY CASCADE"
             )
@@ -52,7 +52,7 @@ def _clean_tables():
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE pricing_rules, reminders_sent, push_subscriptions, webhook_events, gateway_charges, payment_attempts, ledger_entries, split_shares, bill_splits, payments, booking_seats, bookings, showtime_seats, showtimes, "
+                "TRUNCATE booking_snacks, coupon_redemptions, snack_items, coupons, reviews, refresh_tokens, pricing_rules, reminders_sent, push_subscriptions, webhook_events, gateway_charges, payment_attempts, ledger_entries, split_shares, bill_splits, payments, booking_seats, bookings, showtime_seats, showtimes, "
                 "screens, theatres, movies, users RESTART IDENTITY CASCADE"
             )
         )

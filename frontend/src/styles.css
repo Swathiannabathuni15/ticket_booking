@@ -527,3 +527,34 @@ body:has(.paybar) .seatview-float { bottom: 120px; }
 .pct { font-weight: 700; font-size: .85rem; padding: 1px 6px; border-radius: 6px; }
 .pct.up { background: #fde6e9; color: var(--err); }
 .pct.down { background: #e3f6ea; color: var(--ok); }
+
+.captcha { display: flex; justify-content: center; margin: 12px 0; min-height: 65px; }
+
+.google-btn { display: flex; justify-content: center; margin: 6px 0; min-height: 44px; }
+
+.overview { max-width: 60ch; line-height: 1.5; }
+.trailer { position: relative; width: min(560px, 100%); aspect-ratio: 16 / 9; margin-top: 8px; }
+.trailer iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; border-radius: 8px; }
+.cast ul { display: flex; flex-wrap: wrap; gap: 10px; list-style: none; padding: 0; margin: 0; }
+.cast li { display: flex; flex-direction: column; background: var(--card, #fff); border: 1px solid var(--line, #ddd); border-radius: 8px; padding: 8px 12px; }
+.reviews { margin-top: 24px; }
+.stars { color: #f5a623; letter-spacing: 1px; }
+.star-pick { display: flex; gap: 4px; }
+.star { background: none; border: 0; font-size: 28px; color: #bbb; cursor: pointer; padding: 0 2px; }
+.star.on { color: #f5a623; }
+.review-list { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 10px; }
+.review-list li { border: 1px solid var(--line, #ddd); border-radius: 8px; padding: 10px 12px; }
+.review-list li.mine { border-color: #f84464; }
+.review-list p { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.breakdown { list-style: none; padding: 0; margin: 8px 0; }
+.breakdown li { display: flex; justify-content: space-between; padding: 2px 0; }
+.breakdown .saving { color: #1a8a3a; }
+.extras { margin: 12px 0; }
+.extras .menu { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 8px; }
+.extras .menu li { display: grid; grid-template-columns: 1fr auto auto; gap: 12px; align-items: center; }
+.stepper { display: inline-flex; align-items: center; gap: 8px; }
+.stepper output { min-width: 1.5em; text-align: center; font-weight: 600; }
+.code-row { display: flex; gap: 8px; margin: 8px 0; }
+.code-row input { flex: 1; text-transform: uppercase; }
+.ticket-food { margin: 8px 0 0; }

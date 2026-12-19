@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
-import { api, SESSION_EXPIRED, tokenStore, type OtpTarget, type User } from "./api";
+import { api, SESSION_EXPIRED, silentRefresh, tokenStore, type OtpTarget, type User } from "./api";
 import AuthModal from "./pages/Auth";
 
 type AuthCtx = {
@@ -8,9 +8,10 @@ type AuthCtx = {
   loading: boolean;
   /** Open the "Get Started" modal; after a successful sign-in go to `after` (if given). */
   openSignIn: (after?: string) => void;
-  loginWithPassword: (email: string, password: string) => Promise<void>;
+  loginWithPassword: (email: string, password: string, captchaToken?: string) => Promise<void>;
   signupWithPassword: (email: string, password: string) => Promise<void>;
   loginWithOtp: (target: OtpTarget, code: string) => Promise<void>;
+  loginWithGoogle: (credential: string) => Promise<void>;
   logout: () => void;
 };
 
@@ -20,18 +21,16 @@ export const useAuth = () => useContext(Ctx);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const nav = useNavigate();
   const [user, setUser] = useState<User | null>(null);
-  const [loading, setLoading] = useState(!!tokenStore.get());
+  const [loading, setLoading] = useState(tokenStore.maybeSignedIn());
   const [modal, setModal] = useState<{ after?: string } | null>(null);
 
+  // Opening the site: if this browser signed in before, the refresh cookie gives a new access token (kept in memory).
   useEffect(() => {
-    if (!tokenStore.get()) return;
-    api.me()
-      .then((u) => {
-        setUser(u);
-        // Slide the session forward: opening the site renews the 30-day login.
-        api.refresh().then((r) => tokenStore.set(r.access_token)).catch(() => { /* keep the current token */ });
-      })
-      .catch(() => tokenStore.clear())
+    if (!tokenStore.maybeSignedIn()) return;
+    silentRefresh()
+      .then((token) => (token ? api.me() : null))
+      .then((u) => setUser(u))
+      .catch(() => { /* offline or server down: stay signed out for now; the cookie is untouched */ })
       .finally(() => setLoading(false));
   }, []);
 
@@ -51,8 +50,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (to) nav(to, { replace: true });
   }, [modal, nav]);
 
-  const loginWithPassword = useCallback(async (email: string, password: string) => {
-    await finish((await api.login(email, password)).access_token);
+  const loginWithPassword = useCallback(async (email: string, password: string, captchaToken?: string) => {
+    await finish((await api.login(email, password, captchaToken)).access_token);
   }, [finish]);
 
   const signupWithPassword = useCallback(async (email: string, password: string) => {
@@ -64,6 +63,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await finish((await api.otpVerify(target, code)).access_token);
   }, [finish]);
 
+  const loginWithGoogle = useCallback(async (credential: string) => {
+    await finish((await api.google(credential)).access_token);
+  }, [finish]);
+
   const logout = useCallback(() => {
     // Tell the server first, so a copy of the token stops working too; never let a failure block signing out.
     api.logout().catch(() => {}).finally(() => { tokenStore.clear(); setUser(null); });
@@ -72,7 +75,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const openSignIn = useCallback((after?: string) => setModal({ after }), []);
 
   return (
-    <Ctx.Provider value={{ user, loading, openSignIn, loginWithPassword, signupWithPassword, loginWithOtp, logout }}>
+    <Ctx.Provider value={{ user, loading, openSignIn, loginWithPassword, signupWithPassword, loginWithOtp, loginWithGoogle, logout }}>
       {children}
       {modal && <AuthModal onClose={() => setModal(null)} />}
     </Ctx.Provider>

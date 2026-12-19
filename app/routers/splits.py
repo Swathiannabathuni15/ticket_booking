@@ -16,9 +16,9 @@ from app.db import get_db, required
 from app.deps import get_current_user
 from app.models import BillSplit, Booking, BookingSeat, Movie, Showtime, ShowtimeSeat, User
 from app.redis_client import get_redis
-from app.schemas import ShareLinkView, ShareOut, SplitCreate, SplitOut
+from app.schemas import RazorpayVerifyIn, ShareLinkView, ShareOrderOut, ShareOut, SplitCreate, SplitOut
 from app.security import create_share_token
-from app.services import rate_limit
+from app.services import rate_limit, razorpay_gateway
 from app.services import split_service as svc
 
 router = APIRouter(tags=["split-the-bill"])
@@ -65,6 +65,11 @@ def _owner_errors(exc: svc.SplitError):
         return HTTPException(status.HTTP_409_CONFLICT, "This booking is already split")
     if isinstance(exc, svc.BadShares):
         return HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc))
+    if isinstance(exc, svc.SplitLocked):
+        return HTTPException(
+            status.HTTP_409_CONFLICT,
+            "The show has started, so friends' payments are being settled. It can't be cancelled now.",
+        )
     return exc
 
 
@@ -110,6 +115,12 @@ def _link_errors(exc: svc.SplitError):
         return HTTPException(status.HTTP_404_NOT_FOUND, "Invalid payment link")
     if isinstance(exc, svc.SplitClosed):
         return HTTPException(status.HTTP_409_CONFLICT, "This split was cancelled; nothing to pay")
+    if isinstance(exc, svc.ShareAlreadyPaid):
+        return HTTPException(status.HTTP_409_CONFLICT, "This share is already paid")
+    if isinstance(exc, svc.WrongProvider):
+        return HTTPException(
+            status.HTTP_400_BAD_REQUEST, "This server takes payments through Razorpay. Use the Razorpay checkout."
+        )
     return exc
 
 
@@ -173,3 +184,62 @@ def pay_share(
         status=share.status,
         paid_at=share.paid_at,
     )
+
+
+def _need_razorpay() -> None:
+    if settings.payment_provider != "razorpay":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Razorpay is not the payment provider on this server")
+    if not razorpay_gateway.configured():
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Payments are not set up on this server yet")
+
+
+def _share_out(share) -> ShareOut:
+    return ShareOut(
+        id=share.id,
+        name=share.name,
+        amount_cents=share.amount_cents,
+        is_owner=share.is_owner,
+        status=share.status,
+        paid_at=share.paid_at,
+    )
+
+
+@router.post("/pay/share/{token}/razorpay/order", response_model=ShareOrderOut)
+def share_razorpay_order(token: str, db: Session = Depends(get_db), r: redis.Redis = Depends(get_redis)):
+    """A friend's step 1: the Razorpay order for their share (saved first; asking again returns the same one)."""
+    _limit_by_link(token, r)
+    _need_razorpay()
+    try:
+        share, order = svc.start_share_order(db, token)
+    except svc.SplitError as exc:
+        raise _link_errors(exc) from exc
+    except razorpay_gateway.GatewayUnavailable:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "The payment service did not answer. Please try again."
+        ) from None
+    return ShareOrderOut(
+        key_id=settings.razorpay_key_id,
+        order_id=order["id"],
+        amount=order["amount"],
+        currency=order["currency"],
+        name=settings.razorpay_checkout_name,
+        description=f"Your share of the tickets ({share.name})",
+    )
+
+
+@router.post("/pay/share/{token}/razorpay/verify", response_model=ShareOut)
+def share_razorpay_verify(
+    token: str, body: RazorpayVerifyIn, db: Session = Depends(get_db), r: redis.Redis = Depends(get_redis)
+):
+    """A friend's browser says it paid. Only a valid Razorpay signature, for THIS share's order, counts."""
+    _limit_by_link(token, r)
+    _need_razorpay()
+    try:
+        share = svc.resolve_share(db, token)
+    except svc.SplitError as exc:
+        raise _link_errors(exc) from exc
+    if share.gateway_order_id != body.razorpay_order_id or not razorpay_gateway.check_signature(
+        body.razorpay_order_id, body.razorpay_payment_id, body.razorpay_signature
+    ):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "The payment could not be verified")
+    return _share_out(svc.settle_share_payment(db, share.id, body.razorpay_payment_id))

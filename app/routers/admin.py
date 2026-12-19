@@ -1,16 +1,27 @@
 """Admin-only read endpoints for the small admin UI (B5)."""
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.db import get_db
 from app.deps import require_admin
-from app.models import Booking, PricingRule, Screen, User
-from app.schemas import AdminBookingOut, DashboardOut, PricePreviewOut, PricingRuleIn, PricingRuleOut
-from app.services import pricing_service, stats_service
+from app.models import Booking, LedgerEntry, PaymentAttempt, PricingRule, Screen, User
+from app.schemas import (
+    AdminBookingOut,
+    DashboardOut,
+    PricePreviewOut,
+    PricingRuleIn,
+    PricingRuleOut,
+    RetryRefundOut,
+    StuckPaymentRefundOut,
+    StuckRefundsOut,
+    StuckSplitRefundOut,
+)
+from app.services import payment_service, pricing_service, split_service, stats_service
 from app.services.schedule_service import prices_for
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -90,3 +101,68 @@ def preview(screen_id: int, starts_at: datetime, db: Session = Depends(get_db), 
     base = prices_for(db, screen)
     priced = pricing_service.price_for(db, starts_at, base)
     return PricePreviewOut(base=base, final=priced.prices, note=priced.note)
+
+
+@router.get("/refunds", response_model=StuckRefundsOut)
+def stuck_refunds(db: Session = Depends(get_db), _admin: User = Depends(require_admin)):
+    """Refunds that were started but the bank has not confirmed for a while: the ones a person should look at.
+    (The background job keeps retrying them; this page is for when it cannot get through.)"""
+    minutes = settings.refund_stuck_after_minutes
+    cutoff = datetime.now(UTC) - timedelta(minutes=minutes)
+    attempts = db.execute(
+        select(PaymentAttempt, User.email)
+        .join(User, User.id == PaymentAttempt.user_id)
+        .where(
+            PaymentAttempt.status == "refunded",
+            PaymentAttempt.refund_settled_at.is_(None),
+            PaymentAttempt.refund_started_at < cutoff,
+        )
+        .order_by(PaymentAttempt.refund_started_at)
+        .limit(200)
+    ).all()
+    entries = db.scalars(
+        select(LedgerEntry)
+        .where(LedgerEntry.gateway_done.is_(False), LedgerEntry.created_at < cutoff)
+        .order_by(LedgerEntry.id)
+        .limit(200)
+    ).all()
+    return StuckRefundsOut(
+        threshold_minutes=minutes,
+        payments=[
+            StuckPaymentRefundOut(
+                attempt_id=a.id,
+                booking_id=a.booking_id,
+                user_email=email,
+                amount_cents=a.amount_cents,
+                provider=a.provider,
+                charge_id=a.charge_id,
+                reason=a.failure_reason,
+                failures=a.refund_failures,
+                last_error=a.refund_error,
+                since=a.refund_started_at,
+            )
+            for a, email in attempts
+        ],
+        split_money=[
+            StuckSplitRefundOut(
+                entry_id=e.id, kind=e.kind, share_id=e.share_id, amount_cents=e.amount_cents, since=e.created_at
+            )
+            for e in entries
+        ],
+    )
+
+
+@router.post("/refunds/split/retry", response_model=RetryRefundOut)
+def retry_split_refunds(db: Session = Depends(get_db), _admin: User = Depends(require_admin)):
+    """Make the waiting split-bill refunds now (friends' refunds and the booker's repayment)."""
+    done = split_service.process_pending_ledger(db)
+    return RetryRefundOut(result="refunded" if done else "failed")
+
+
+@router.post("/refunds/{attempt_id}/retry", response_model=RetryRefundOut)
+def retry_refund(attempt_id: int, db: Session = Depends(get_db), _admin: User = Depends(require_admin)):
+    """Try one stuck refund again now. It asks the bank first, so it can never refund the same payment twice."""
+    try:
+        return RetryRefundOut(result=payment_service.retry_refund(db, attempt_id))
+    except payment_service.BookingNotPayable:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No refund is waiting for that payment") from None

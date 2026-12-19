@@ -17,7 +17,7 @@ These are the parts that go beyond a basic booking site.
 5. **An AI assistant that can't spend your money.** Ask it to find a movie or hold seats. It has no way to pay, so even a trick can't make it charge you.
 6. **Fair rate limits.** Limits are counted per person (email, phone number or account), not per internet address. Too many tries gets a "slow down" reply.
 7. **Proven under load.** We tested 1,000 users fighting for 260 seats. Zero seats were double booked.
-8. **Real notifications before your movie.** Turn on reminders once and you get a system notification (like any app) 15 minutes before a show you paid for: "Have you reached the theatre?", with Directions and "I'm here" buttons. It works even when the website is closed.
+8. **Real notifications before your movie.** Turn on reminders once and you get a system notification (like any app) 10 minutes before a show you paid for, and an email too if you signed in with an email address and the server can send mail: "Have you reached the theatre?", with Directions and "I'm here" buttons. It works even when the website is closed.
 9. **Directions to the theatre.** One tap opens Google Maps with the route from where you are, and a small map shows on your confirmed booking. No API key needed.
 10. **Stay signed in.** Sign in once and you stay signed in for 30 days. Every time you open the site the 30 days start again.
 11. **A real 3D hall.** Tap "View in 3D" to see the hall from your seat's real position and height (drag to look around), or switch to the whole-hall overview and tap any seat to sit there. Built from our own seat layout.
@@ -28,6 +28,8 @@ These are the parts that go beyond a basic booking site.
 16. **An admin dashboard.** **Admin > Dashboard** shows revenue, tickets sold, average ticket price and how many started bookings got paid, a bar chart per day for revenue and for bookings (or the same as a table), how full every show is, and the top movies. Only paid bookings count, and days follow the cinema's clock.
 
 Also included: city picker, movie posters, Telugu movies, email or phone-code sign in, a small admin area, and a white page with a soft moving background.
+
+**How it fits together:** see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (diagrams of holds, payments, live updates and failures).
 
 ## How to run it
 
@@ -107,7 +109,7 @@ npm run dev
 4. On the payment page, try the **Demo card** menu. "Bank charges, but the reply is lost" shows the safe-payment feature: the page says "Confirming..." and a few seconds later the booking confirms by itself.
 5. Press **View e-ticket** to see your QR ticket. Then sign in as the admin (step 8), open **Admin > Check-in** and type the code under the QR code: the first time it says ADMIT, the second time DO NOT ADMIT. (Shows more than 3 hours away say "entry is not open yet", which is correct.) The QR code opens `http://localhost:5173/ticket/<code>`, so it only works from a phone if you set `PUBLIC_BASE_URL` to an address the phone can reach (see "Use it on your phone").
 6. Press **Split the bill**, add friends, and open a link in a private window to pay as a friend.
-7. Try the notification: click your email at the top right, press **Turn on ticket reminders**, allow it, then press **Send a test**. For the real thing, run `python scripts/demo_reminder.py` (makes a show starting in 12 minutes), book and pay for it, and make sure the two programs above are running. A notification appears when it is 15 minutes away.
+7. Try the notification: click your email at the top right, press **Turn on ticket reminders**, allow it, then press **Send a test**. For the real thing, run `python scripts/demo_reminder.py` (makes a show starting in 12 minutes), book and pay for it, and make sure the two programs above are running. A notification appears when it is 10 minutes away.
 8. Admin login: `admin@demo-cinema.com` / `demo-password-1`.
 
 ## Optional
@@ -147,7 +149,65 @@ How it stays safe:
 - While Razorpay is the provider, the fake card endpoint is switched **off**, so nobody can "pay" with the demo card.
 - With `ENVIRONMENT=production` the server refuses to start with the fake bank or without the keys.
 
-Not covered yet: the split-the-bill friend shares still use the fake ledger, and cancelling an already paid booking does not refund it.
+Also covered with Razorpay:
+- **Cancelling a paid booking refunds it** (until `REFUND_CUTOFF_MINUTES`, 60 by default, before the show, and never after the ticket was scanned).
+- **Split the bill:** each friend pays their own Razorpay order. If the split or booking is cancelled, every friend is refunded. After the show starts, the booker's card is partly refunded for what the friends paid. A failed refund is retried and is never made twice.
+
+## Live updates
+
+Seat maps and "your payment was confirmed" now update by themselves, without reloading. The server pushes a small "something changed" message (Server-Sent Events over Redis) and the page then asks the normal API for the new data. If Redis or the connection drops, the page reconnects, and a slow check every 20 seconds still catches anything missed (for example a hold that simply ran out). A message never carries data, so a missed one can only show slightly old seats, never wrong ones.
+
+## How sign-in is kept (cookies)
+
+- After sign-in the website gets a **15-minute access token** that lives only in the page's memory. Nothing is left in local storage for a script to steal.
+- The long part of the sign-in is a **refresh cookie** that JavaScript cannot read (`HttpOnly`). When the access token runs out, the page quietly asks the server for a new one and repeats the call.
+- **Rotation:** every refresh gives a new cookie and retires the old one. If an old cookie is ever used again after a few seconds, it was copied, so that whole sign-in is cancelled and the person signs in again. Two tabs refreshing at the same moment are allowed.
+- The database keeps only a hash of each cookie. A sign-in ends 30 days after its last use (`REFRESH_TOKEN_DAYS`) and never lives past `MAX_SESSION_DAYS` (90) from the real sign-in. Logging out cancels the cookie too.
+- The refresh call needs a custom header (`X-CSRF-Protection`), and the cookie is `SameSite=Lax`, so another website cannot trigger it.
+- **On a real server** set `COOKIE_SECURE=true` (https only). If the website and the API are on different sites, use `COOKIE_SAMESITE=none` and keep `CORS_ORIGINS` exact.
+
+## Captcha on sign-in
+
+Instead of locking someone out, the server asks for a captcha only after **3 wrong passwords for the same email** (`CAPTCHA_AFTER_FAILURES`). A real person solves it and carries on. A script cannot keep guessing, because without a solved captcha it never even gets its password checked.
+
+To turn it on, use [Cloudflare Turnstile](https://developers.cloudflare.com/turnstile/) (free). For testing, Cloudflare publishes dummy keys; look for "Testing" in their Turnstile docs.
+```
+CAPTCHA_PROVIDER=turnstile
+TURNSTILE_SITE_KEY=...      # public: the website uses it to draw the box
+TURNSTILE_SECRET_KEY=...    # secret: .env or your secret store only
+```
+It is off by default. Counting is per email (like the sign-in limit), not per address, so many accounts guessed with one password are not caught here.
+
+## Backups
+Run `python scripts/backup_db.py` to save the whole database to `backups/` (private folder, ignored by git).
+`--restore-check` loads the newest backup into a scratch database and compares the row counts, so you know
+a restore really works. `--keep N` deletes older files. Do a restore check once a week.
+
+## Visitors who are not signed in
+Each internet address may make 30 requests a second and 300 a minute. Signed-in users keep their own limit.
+If the app sits behind a proxy or load balancer, set `TRUSTED_PROXY_HOPS` (for example `1`) so the real
+visitor address is used. Leave it at `0` when nothing is in front.
+
+## Google sign-in
+Create an OAuth "Web" client in Google Cloud, add your site address as an allowed origin, and put the client
+id in `.env` as `GOOGLE_CLIENT_ID`. The button then appears. The server checks Google's signature, the
+audience, and that the email is verified. Admin accounts must use their password.
+
+## Movie pages
+Each movie has an overview, cast, a trailer and star reviews. Run `scripts/tmdb_lookup.py` then
+`scripts/fetch_posters.py --all-movies` (needs `TMDB_API_KEY`) to fill them in. Only people who bought a
+ticket for a show that has already started can write a review. Admins can remove a review.
+
+## Offer codes and food
+In Admin > "Offers & food" you can add offer codes (percent or flat, with a minimum, a use limit and a
+per-person limit) and a food menu. A customer picks both on the checkout page, before paying. The offer
+applies to tickets only and never takes a booking below Rs 1. A refund gives back the full amount, food
+included.
+
+## Failed refunds
+Admin > "Refunds" lists refunds that have not settled after 10 minutes (`REFUND_STUCK_AFTER_MINUTES`) and
+has a Retry button. A retry first asks Razorpay, so money is never refunded twice. Customers get an email
+when a refund is made.
 
 ## Use it on your phone
 
@@ -251,8 +311,7 @@ The second test mostly shows one laptop running out of power. To run it yourself
 
 These are real, and I know about them. None of them lets a seat be sold twice.
 
-- **Locking someone out.** Sign-in is limited per email, so someone can type wrong passwords for your email and block your sign-in for a minute. The usual fix is a captcha.
-- **The 8-seat hold limit has a small gap.** Two requests at the same instant could briefly hold more than 8 seats (the booking itself is still capped at 8).
+- **Locking someone out.** The plain sign-in limit (10 a minute per email) still applies, so someone can type wrong passwords for your email and block your sign-in for a minute. The captcha makes this much rarer, but does not remove the limit.
 - **Rate-limit counters reset every minute,** so a short double burst is possible across the boundary.
 - **Booking status is copied onto each seat row** so the database can enforce "one active booking per seat". Any new code that changes a booking's status must update that copy too.
 

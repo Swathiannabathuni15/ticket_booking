@@ -8,7 +8,23 @@ from sqlalchemy.exc import TimeoutError as PoolTimeout
 from app.config import settings
 from app.gateway_middleware import VERSION_PREFIX, PerUserRateLimit
 from app.observability import RequestContext, error_body, install_error_handlers, setup_error_tracking, setup_logging
-from app.routers import admin, agent, auth, bookings, catalog, finder, holds, payments, push, showtimes, splits, tickets
+from app.routers import (
+    admin,
+    agent,
+    auth,
+    bookings,
+    catalog,
+    finder,
+    holds,
+    live,
+    offers,
+    payments,
+    push,
+    reviews,
+    showtimes,
+    splits,
+    tickets,
+)
 
 setup_logging()
 setup_error_tracking()
@@ -28,6 +44,9 @@ async def lifespan(_app: FastAPI):
 
         inprocess.start()
     yield
+    from app import live as live_hub
+
+    await live_hub.hub.close()
 
 
 app = FastAPI(title="Ticket Booking API", version="1.0.0", lifespan=lifespan)
@@ -40,6 +59,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip()],
     allow_origin_regex=settings.cors_origin_regex or None,
+    allow_credentials=True,  # the sign-in cookie travels on cross-origin calls (never with a wildcard origin)
     allow_methods=["*"],
     allow_headers=["*"],  # Authorization, Idempotency-Key, Content-Type, X-Request-ID
     # so the UI can show "try again in N s", and quote the request id when something fails
@@ -56,6 +76,9 @@ def public_config():
     return {
         "test_cards": settings.gateway_allow_test_methods and settings.payment_provider == "simulated",
         "payment_provider": settings.payment_provider,
+        # the public half of the captcha key (the page needs it to draw the widget); null = captcha is off
+        "google_client_id": settings.google_client_id or None,
+        "captcha_site_key": settings.turnstile_site_key if settings.captcha_provider == "turnstile" else None,
     }
 
 
@@ -69,10 +92,13 @@ ROUTERS = [
     agent.router,
     auth.router,
     catalog.router,
+    offers.router,
+    reviews.router,
     showtimes.router,
     finder.router,
     bookings.router,
     holds.router,
+    live.router,
     payments.router,
     push.router,
     splits.router,

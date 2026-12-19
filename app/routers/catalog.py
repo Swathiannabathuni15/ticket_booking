@@ -11,7 +11,18 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.deps import require_admin
 from app.models import Movie, Screen, Showtime, Theatre, User
-from app.schemas import MovieCreate, MovieOut, MovieUpdate, ScreenCreate, ScreenOut, TheatreCreate, TheatreOut
+from app.routers.reviews import rating_summary
+from app.schemas import (
+    CastMember,
+    MovieCreate,
+    MovieDetailOut,
+    MovieOut,
+    MovieUpdate,
+    ScreenCreate,
+    ScreenOut,
+    TheatreCreate,
+    TheatreOut,
+)
 
 router = APIRouter(tags=["catalog"])
 
@@ -32,7 +43,10 @@ def update_movie(
     if movie is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Movie not found")
     for field, value in body.model_dump(exclude_unset=True).items():
-        setattr(movie, field, value)
+        if field == "cast":  # stored as a JSON list under another name
+            movie.cast_json = value or []
+        else:
+            setattr(movie, field, value)
     db.commit()
     return movie
 
@@ -73,12 +87,21 @@ def list_movies(
     return db.scalars(stmt).all()
 
 
-@router.get("/movies/{movie_id}", response_model=MovieOut)
+@router.get("/movies/{movie_id}", response_model=MovieDetailOut)
 def get_movie(movie_id: int, db: Session = Depends(get_db)):
     movie = db.get(Movie, movie_id)
     if movie is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Movie not found")
-    return movie
+    average, count = rating_summary(db, movie_id)
+    return MovieDetailOut.model_validate(movie).model_copy(
+        update={
+            "overview": movie.overview,
+            "cast": [CastMember(**c) for c in (movie.cast_json or [])],
+            "trailer_youtube_id": movie.trailer_youtube_id,
+            "viewer_rating": average,
+            "review_count": count,
+        }
+    )
 
 
 @router.get("/cities", response_model=list[str])

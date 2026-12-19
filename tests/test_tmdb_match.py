@@ -96,3 +96,33 @@ def test_apply_sends_only_known_fields_and_only_tmdb_images(client):
     got = [x for x in client.get("/movies?limit=100").json() if x["id"] == m["id"]][0]
     assert got["poster_url"].startswith("https://image.tmdb.org/") and got["duration_minutes"] == 132
     assert got["language"] == "Telugu" and got["title"] == "Apply Me"  # fields we don't allow are untouched
+
+
+# ---------- movie-page details from TMDB's answer ----------
+
+
+def test_details_keep_the_story_the_top_cast_and_one_youtube_trailer():
+    detail = {
+        "overview": "  A heist in the rain.  ",
+        "credits": {
+            "cast": [{"name": f"Actor {i}", "character": f"Role {i}", "order": i} for i in (3, 1, 2)] + [{"order": 0}]
+        },
+        "videos": {
+            "results": [
+                {"site": "Vimeo", "type": "Trailer", "key": "vimeo123456"},
+                {"site": "YouTube", "type": "Teaser", "key": "teaserKEY11"},
+                {"site": "YouTube", "type": "Trailer", "key": "bad key!!", "official": True},
+                {"site": "YouTube", "type": "Trailer", "key": "unofficial1"},
+                {"site": "YouTube", "type": "Trailer", "key": "officialKEY", "official": True},
+            ]
+        },
+    }
+    got = standalone.details_from(detail)
+    assert got["overview"] == "A heist in the rain."
+    assert [c["name"] for c in got["cast"]] == ["Actor 1", "Actor 2", "Actor 3"]  # in billing order, nameless skipped
+    assert got["trailer_youtube_id"] == "officialKEY"  # official beats unofficial; wrong site/type/format ignored
+
+
+def test_details_are_empty_when_tmdb_knows_nothing():
+    assert standalone.details_from({}) == {}
+    assert standalone.details_from({"overview": "", "credits": None, "videos": {"results": []}}) == {}

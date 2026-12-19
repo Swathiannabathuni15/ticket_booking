@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import live
 from app.db import get_db
 from app.deps import get_current_user
 from app.models import Booking, ShowtimeSeat, User
@@ -65,6 +66,7 @@ def create_booking(
     else:
         with contextlib.suppress(holds.HoldUnavailable):  # booking is committed; holds just expire on their own
             holds.release_holds(r, seat_ids, user.id)
+        live.publish_showtime(booking.showtime_id)  # seats are now taken: other people's maps update at once
     return booking
 
 
@@ -82,3 +84,5 @@ def cancel(booking_id: int, db: Session = Depends(get_db), user: User = Depends(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Booking not found") from None
     except svc.NotYourBooking:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Not your booking") from None
+    except svc.CancelNotAllowed as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None

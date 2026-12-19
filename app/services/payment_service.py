@@ -38,10 +38,11 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app import live
 from app.config import settings
-from app.db import required
-from app.models import Booking, BookingSeat, Payment, PaymentAttempt, WebhookEvent
-from app.services import fake_gateway, razorpay_gateway, ticket_email, ticket_service
+from app.db import SessionLocal, required
+from app.models import Booking, BookingSeat, Payment, PaymentAttempt, SplitShare, WebhookEvent
+from app.services import fake_gateway, razorpay_gateway, split_service, ticket_email, ticket_service
 from app.services.split_service import booking_total_cents
 
 log = logging.getLogger(__name__)
@@ -158,16 +159,73 @@ def _mark_failed(db: Session, attempt_id: int, reason: str) -> None:
     db.commit()
 
 
-def _refund(provider: str, gateway_key: str, payment_id: str, amount_cents: int) -> None:
-    """Give the money back through whoever took it. A Razorpay refund that fails now (network) is NOT lost:
-    the attempt is already marked refunded, and the sweeper re-checks those and retries."""
+def refund_payment(provider: str, gateway_key: str, payment_id: str, amount_cents: int) -> bool:
+    """Give the money back through whoever took it. Returns True once the bank has it. A Razorpay refund that
+    fails now (network) is NOT lost: the attempt is already marked refunded, the failure is noted on it (the admin
+    Refunds page shows it), and the sweeper re-checks those and retries."""
     if provider == "razorpay":
         try:
             razorpay_gateway.refund(payment_id, amount_cents)
-        except (razorpay_gateway.GatewayUnavailable, razorpay_gateway.NotConfigured):
+        except (razorpay_gateway.GatewayUnavailable, razorpay_gateway.NotConfigured) as exc:
             log.error("refund of %s did not go through now; the sweeper will retry", payment_id)
+            _note_refund_failure(payment_id, f"{type(exc).__name__}: {exc}"[:200])
+            return False
     else:
         fake_gateway.refund(gateway_key)
+    _mark_refund_settled(payment_id)
+    return True
+
+
+def _mark_refund_settled(payment_id: str) -> None:
+    """Remember the money is back. Its own short session: this runs after the main transaction is over."""
+    with SessionLocal() as db:
+        db.execute(
+            update(PaymentAttempt)
+            .where(PaymentAttempt.charge_id == payment_id, PaymentAttempt.status == "refunded")
+            .values(refund_settled_at=_now(), refund_error=None)
+        )
+        db.commit()
+
+
+def _note_refund_failure(payment_id: str, why: str) -> None:
+    with SessionLocal() as db:
+        db.execute(
+            update(PaymentAttempt)
+            .where(PaymentAttempt.charge_id == payment_id, PaymentAttempt.status == "refunded")
+            .values(refund_failures=PaymentAttempt.refund_failures + 1, refund_error=why)
+        )
+        db.commit()
+
+
+def retry_refund(db: Session, attempt_id: int) -> str:
+    """Admin button: try a stuck refund again. Asks the bank first, so it can never refund twice.
+    Returns "refunded", "already_refunded" or "failed"."""
+    a = db.scalar(
+        select(PaymentAttempt)
+        .where(PaymentAttempt.id == attempt_id, PaymentAttempt.status == "refunded")
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if a is None or not a.charge_id:
+        db.rollback()
+        raise BookingNotPayable(attempt_id)
+    try:
+        if a.provider == "razorpay":
+            if razorpay_gateway.fetch_payment(a.charge_id).get("status") != "captured":
+                a.refund_settled_at, a.refund_error = _now(), None
+                db.commit()
+                return "already_refunded"  # the bank had already returned it
+            razorpay_gateway.refund(a.charge_id, a.amount_cents)
+        else:
+            fake_gateway.refund(a.gateway_key)
+    except (razorpay_gateway.GatewayUnavailable, razorpay_gateway.NotConfigured) as exc:
+        a.refund_failures += 1
+        a.refund_error = f"{type(exc).__name__}: {exc}"[:200]
+        db.commit()
+        return "failed"
+    a.refund_settled_at, a.refund_error = _now(), None
+    db.commit()
+    return "refunded"
 
 
 # NOTE ON LOCKED READS. Every `with_for_update()` select here also says populate_existing: after waiting for
@@ -217,6 +275,7 @@ def _settle_success(db: Session, attempt_id: int, charge_id: str) -> Booking:
             just_confirmed = True
         else:
             attempt.status = "refunded"
+            attempt.refund_started_at = _now()
             attempt.failure_reason = f"paid, but the booking was already {booking.status}"
             refund_args = (attempt.provider, attempt.gateway_key, charge_id, attempt.amount_cents)
         db.commit()
@@ -224,8 +283,12 @@ def _settle_success(db: Session, attempt_id: int, charge_id: str) -> Booking:
         db.rollback()
         raise
     if refund_args:
-        _refund(*refund_args)
+        refund_payment(*refund_args)
         log.warning("refunded charge %s: booking %s was not payable", charge_id, booking_id)
+        ticket_email.notify_refund(booking.id, refund_args[3], "late")
+    if just_confirmed or refund_args:
+        live.publish_user(booking.user_id, booking.id)  # the checkout page updates the instant this happens
+        live.publish_showtime(booking.showtime_id)
     if just_confirmed:
         ticket_email.notify(booking.id)  # best effort, after commit; the sweeper retries
     return booking
@@ -366,10 +429,22 @@ def handle_razorpay_webhook(db: Session, event_id: str, event: dict) -> str:
         attempt = (
             db.scalar(select(PaymentAttempt).where(PaymentAttempt.gateway_order_id == order_id)) if order_id else None
         )
-        if attempt is None:
-            db.commit()
-            return "unknown"
         kind = event.get("event")
+        if attempt is None:
+            share = db.scalar(select(SplitShare).where(SplitShare.gateway_order_id == order_id)) if order_id else None
+            if share is None:
+                db.commit()
+                return "unknown"
+            # a friend's split-bill share, not a booking
+            if kind in ("payment.captured", "order.paid") and payment.get("id"):
+                if payment.get("amount") != share.amount_cents:
+                    log.error("webhook amount mismatch on share order %s", order_id)
+                    db.commit()
+                    return "amount_mismatch"
+                split_service.settle_share_payment(db, share.id, payment["id"])  # commits the event row too
+                return "processed"
+            db.commit()
+            return "ignored"
         if kind in ("payment.captured", "order.paid") and payment.get("id"):
             if (
                 payment.get("amount") != attempt.amount_cents
@@ -469,22 +544,32 @@ def reconcile_pending_attempts(db: Session) -> int:
         else:
             continue
         fixed += 1
-    # we marked it refunded but crashed before telling the bank
-    for a in db.scalars(select(PaymentAttempt).where(PaymentAttempt.status == "refunded")).all():
-        if a.provider == "razorpay":
-            # Only recent ones: each check is a call to Razorpay.
-            if a.charge_id and a.updated_at > now - timedelta(days=1):
-                try:
-                    if razorpay_gateway.fetch_payment(a.charge_id).get("status") == "captured":  # not refunded yet
-                        razorpay_gateway.refund(a.charge_id, a.amount_cents)
-                        fixed += 1
-                except (razorpay_gateway.GatewayUnavailable, razorpay_gateway.NotConfigured):
+    # we marked it refunded but crashed before telling the bank (or the bank was unreachable): finish those
+    for a in db.scalars(
+        select(PaymentAttempt)
+        .where(PaymentAttempt.status == "refunded", PaymentAttempt.refund_settled_at.is_(None))
+        .order_by(PaymentAttempt.id)
+        .limit(50)
+    ).all():
+        try:
+            if a.provider == "razorpay":
+                if not a.charge_id:
                     continue
+                if razorpay_gateway.fetch_payment(a.charge_id).get("status") == "captured":  # not refunded yet
+                    razorpay_gateway.refund(a.charge_id, a.amount_cents)
+                    fixed += 1
+            else:
+                charge = fake_gateway.get_charge(a.gateway_key)
+                if charge is not None and charge.status == "succeeded":
+                    fake_gateway.refund(a.gateway_key)
+                    fixed += 1
+        except (razorpay_gateway.GatewayUnavailable, razorpay_gateway.NotConfigured) as exc:
+            a.refund_failures += 1
+            a.refund_error = f"{type(exc).__name__}: {exc}"[:200]
+            db.commit()
             continue
-        charge = fake_gateway.get_charge(a.gateway_key)
-        if charge is not None and charge.status == "succeeded":
-            fake_gateway.refund(a.gateway_key)
-            fixed += 1
+        a.refund_settled_at, a.refund_error = now, None  # the bank has it (or had it all along)
+        db.commit()
     return fixed
 
 
@@ -510,11 +595,16 @@ def expire_unpaid_bookings(db: Session) -> int:
         update(Booking)
         .where(Booking.status == "pending_payment", Booking.payment_due_at < now, ~in_flight)
         .values(status="cancelled", cancelled_at=now)
-        .returning(Booking.id)
+        .returning(Booking.id, Booking.showtime_id, Booking.user_id)
     )
-    expired_ids = [row[0] for row in result]
+    expired = result.all()
+    expired_ids = [row[0] for row in expired]
     if expired_ids:
         # BookingSeat.status is a denormalized copy - see app/models.py.
         db.execute(update(BookingSeat).where(BookingSeat.booking_id.in_(expired_ids)).values(status="cancelled"))
     db.commit()
+    for showtime_id in {row[1] for row in expired}:
+        live.publish_showtime(showtime_id)  # expired holds free their seats
+    for booking_id, _showtime_id, user_id in expired:
+        live.publish_user(user_id, booking_id)
     return len(expired_ids)

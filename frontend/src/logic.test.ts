@@ -85,8 +85,8 @@ describe("reminders + directions", () => {
   const b = (id: number, minutesFromNow: number, status = "confirmed") => ({
     id, status, starts_at: new Date(NOW + minutesFromNow * 60000).toISOString(),
   }) as unknown as import("./api").Booking;
-  it("reminds only for paid shows starting within 15 minutes", () => {
-    const list = [b(1, 10), b(2, 16), b(3, -5), b(4, 14.9), b(5, 10, "pending_payment"), b(6, 10, "cancelled")];
+  it("reminds only for paid shows starting within 10 minutes", () => {
+    const list = [b(1, 10), b(2, 11), b(3, -5), b(4, 9.9), b(5, 10, "pending_payment"), b(6, 10, "cancelled")];
     expect(dueReminders(list, NOW, new Set()).map((x) => x.id)).toEqual([1, 4]);
   });
   it("does not remind again after the person dismissed it", () => {
@@ -206,5 +206,14 @@ describe("withReference", () => {
     expect(withReference(500, "Oops.", { request_id: "3f2a9c1b77" })).toBe("Oops. (Reference: 3f2a9c1b)");
     expect(withReference(404, "Not found.", { request_id: "3f2a9c1b77" })).toBe("Not found.");
     expect(withReference(500, "Oops.", null)).toBe("Oops.");
+  });
+});
+
+describe("ApiError code", () => {
+  it("carries the server's machine-readable reason", async () => {
+    const { ApiError } = await import("./api");
+    const e = new ApiError(428, "Please complete the captcha", undefined, "captcha_required");
+    expect(e.code).toBe("captcha_required");
+    expect(e.status).toBe(428);
   });
 });

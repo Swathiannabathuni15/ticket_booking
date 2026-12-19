@@ -3,7 +3,7 @@ import { api } from "../api";
 import { disablePush, enablePush, pushState, type PushState } from "../push";
 import { errText } from "../hooks";
 
-/** Turn phone / desktop reminders ("your movie starts in 15 minutes") on or off. */
+/** Turn phone / desktop reminders ("your movie starts in 10 minutes") on or off. */
 export default function ReminderOptIn({ compact = false }: { compact?: boolean }) {
   const [state, setState] = useState<PushState | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -27,7 +27,7 @@ export default function ReminderOptIn({ compact = false }: { compact?: boolean }
     <div className={compact ? "optin compact" : "optin card"}>
       {!compact && <strong>🔔 Get a notification before your movie</strong>}
       {state === "off" && (
-        <button className="primary" disabled={busy} onClick={() => run(enablePush, "Done. You'll get a notification 15 minutes before your show.")}>
+        <button className="primary" disabled={busy} onClick={() => run(enablePush, "Done. You'll get a notification 10 minutes before your show.")}>
           {compact ? "🔔 Turn on ticket reminders" : "Turn on reminders"}
         </button>
       )}

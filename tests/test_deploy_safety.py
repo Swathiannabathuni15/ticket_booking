@@ -16,6 +16,7 @@ def _prod(**over):
         cors_origin_regex="",
         gateway_allow_test_methods=False,
         public_base_url="https://tickets.example.com",
+        cookie_secure=True,
         payment_provider="razorpay",
         razorpay_key_id="rzp_test_x",
         razorpay_key_secret="s",
@@ -80,7 +81,20 @@ def test_a_code_can_never_open_an_admin_account(client):
 def test_background_round_runs_the_jobs_and_only_one_process_wins_the_lock():
     r = _test_redis()
     first = inprocess.tick(r)
-    assert set(first) == {"reconciled", "expired", "reminders", "ticket_emails", "scheduled"} and "skipped" not in first
+    assert (
+        set(first)
+        == {
+            "reconciled",
+            "expired",
+            "reminders",
+            "ticket_emails",
+            "reminder_emails",
+            "split_money",
+            "old_sessions",
+            "scheduled",
+        }
+        and "skipped" not in first
+    )
     assert inprocess.tick(r) == {"skipped": True}  # a second server in the same moment does nothing
     r.delete(inprocess.LOCK_KEY)
     assert "skipped" not in inprocess.tick(r)

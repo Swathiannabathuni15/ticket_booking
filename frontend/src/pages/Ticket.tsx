@@ -63,6 +63,7 @@ export function TicketPage() {
           <div className="ticket-code">{t.ticket_code}</div>
           {t.state === "valid" && <p className="muted">Show this QR code at the entrance. Brightness up helps the scanner.</p>}
           {t.state === "used" && t.checked_in_at && <p className="muted">Checked in at {time(t.checked_in_at)}. Enjoy the movie!</p>}
+          {t.snacks.length > 0 && <p className="small ticket-food">🍿 Food: {t.snacks.map((x) => `${x.qty} × ${x.name}`).join(", ")} <span className="muted">(collect at the counter)</span></p>}
           <div className="ticket-total"><span className="muted">Amount paid</span><strong>{money(t.total_cents)}</strong></div>
         </div>
       </article>

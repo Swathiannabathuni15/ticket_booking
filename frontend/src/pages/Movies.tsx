@@ -6,6 +6,7 @@ import { DirectionsButton } from "../components/Directions";
 import SeatFinder from "../components/SeatFinder";
 import Poster from "../components/Poster";
 import { ErrorBanner, Loading } from "../components/ui";
+import Reviews from "../components/Reviews";
 import { useLoad } from "../hooks";
 
 export const matches = (m: Movie, q: string) =>
@@ -104,6 +105,18 @@ export function MoviesPage({ search }: { search: string }) {
 
 const dayKey = (d: Date) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 
+/** The trailer plays only after a click: nothing is downloaded from YouTube until the person asks. */
+function Trailer({ id, title }: { id: string; title: string }) {
+  const [open, setOpen] = useState(false);
+  if (!open) return <button onClick={() => setOpen(true)}>▶ Watch trailer</button>;
+  return (
+    <div className="trailer">
+      <iframe src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(id)}?autoplay=1&rel=0`} title={`${title} trailer`}
+        allow="autoplay; encrypted-media; picture-in-picture" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" />
+    </div>
+  );
+}
+
 export function MovieShowtimesPage() {
   const movieId = Number(useParams().id);
   const { city } = useCity();
@@ -137,8 +150,17 @@ export function MovieShowtimesPage() {
           <div>
             <h1>{mv.title}</h1>
             {mv.rating !== null && <p className="rate">★ {mv.rating.toFixed(1)}/10</p>}
+            {mv.viewer_rating !== null && <p className="rate">★ {mv.viewer_rating.toFixed(1)}/5 <span className="muted small">from {mv.review_count} viewer{mv.review_count === 1 ? "" : "s"}</span></p>}
             <p className="muted">{[mv.language, mv.genre, `${Math.floor(mv.duration_minutes / 60)}h ${mv.duration_minutes % 60}m`].filter(Boolean).join(" • ")}</p>
+            {mv.overview && <p className="overview">{mv.overview}</p>}
+            {mv.trailer_youtube_id && <Trailer id={mv.trailer_youtube_id} title={mv.title} />}
           </div>
+        </section>
+      )}
+      {mv && mv.cast.length > 0 && (
+        <section className="cast" aria-label="Cast">
+          <h2>Cast</h2>
+          <ul>{mv.cast.map((c) => <li key={c.name + c.character}><strong>{c.name}</strong>{c.character && <span className="muted small">{c.character}</span>}</li>)}</ul>
         </section>
       )}
       <ErrorBanner message={shows.error ?? movie.error} />
@@ -176,6 +198,7 @@ export function MovieShowtimesPage() {
           </div>
         </div>
       ))}
+      {mv && <Reviews movieId={movieId} onChanged={movie.reload} />}
     </>
   );
 }

@@ -17,16 +17,51 @@ export function apiBase(env: string | undefined = import.meta.env.VITE_API_URL, 
 const BASE = typeof window === "undefined" ? "http://localhost:8000" : apiBase();  // no window in unit tests
 /** All endpoints are versioned: a future incompatible API change goes to /api/v2 without breaking this site. */
 const API = `${BASE}/api/v1`;
-const TOKEN_KEY = "tb_token";
 
-export const tokenStore = {
-  get: () => localStorage.getItem(TOKEN_KEY),
-  set: (t: string) => localStorage.setItem(TOKEN_KEY, t),
-  clear: () => localStorage.removeItem(TOKEN_KEY),
+// The access token lives in MEMORY only (a script that gets into the page cannot read it after a reload). The long
+// part of the sign-in is an HttpOnly cookie the browser keeps and JavaScript cannot see. This hint only remembers
+// "this browser has signed in before", so first-time visitors do not call /auth/refresh for nothing.
+const HINT_KEY = "tb_signed_in";
+let accessToken: string | null = null;
+try { localStorage.removeItem("tb_token"); } catch { /* an old token from before cookie sign-in: forget it */ }
+const hint = {
+  get: () => { try { return localStorage.getItem(HINT_KEY) === "1"; } catch { return false; } },
+  set: () => { try { localStorage.setItem(HINT_KEY, "1"); } catch { /* private mode: sign-in just won't survive a reload */ } },
+  clear: () => { try { localStorage.removeItem(HINT_KEY); } catch { /* ignore */ } },
 };
 
+/** Addresses for the live (Server-Sent Events) streams. The browser opens these itself, so they are full URLs. */
+export const liveUrl = {
+  showtime: (id: number) => `${API}/live/showtimes/${id}`,
+  me: (ticket: string) => `${API}/live/me?ticket=${encodeURIComponent(ticket)}`,
+};
+
+export const tokenStore = {
+  get: () => accessToken,
+  set: (t: string) => { accessToken = t; hint.set(); },
+  clear: () => { accessToken = null; hint.clear(); },
+  /** Was this browser signed in before? Then ask the server (with the cookie) for a fresh access token. */
+  maybeSignedIn: () => hint.get(),
+};
+
+let refreshing: Promise<string | null> | null = null;
+/** Get a new access token using the refresh cookie. Several callers at once share ONE request (the server rotates
+ *  the cookie on every use). Returns null if the session is over; a network failure keeps the current state. */
+export function silentRefresh(): Promise<string | null> {
+  refreshing ??= (async () => {
+    try {
+      const res = await fetch(API + "/auth/refresh", { method: "POST", credentials: "include", headers: { "X-CSRF-Protection": "1" } });
+      if (!res.ok) { if (res.status === 401 || res.status === 403) tokenStore.clear(); return null; }
+      const { access_token } = (await res.json()) as { access_token: string };
+      tokenStore.set(access_token);
+      return access_token;
+    } catch { return null; }
+  })().finally(() => { refreshing = null; });
+  return refreshing;
+}
+
 export class ApiError extends Error {
-  constructor(public status: number, message: string, public retryAfter?: number) {
+  constructor(public status: number, message: string, public retryAfter?: number, public code?: string) {
     super(message);
   }
 }
@@ -56,6 +91,12 @@ export function withReference(status: number, message: string, body: unknown): s
   return status >= 500 && typeof rid === "string" && rid !== "-" ? `${message} (Reference: ${rid.slice(0, 8)})` : message;
 }
 
+/** The machine-readable reason the server gives with an error (e.g. "captcha_required"). */
+function codeOf(body: unknown): string | undefined {
+  const c = (body as { code?: unknown } | null)?.code;
+  return typeof c === "string" ? c : undefined;
+}
+
 function detailOf(body: unknown): string {
   const d = (body as { detail?: unknown } | null)?.detail;
   if (typeof d === "string") return d;
@@ -68,18 +109,28 @@ export async function request<T>(
   path: string,
   opts: { body?: unknown; headers?: Record<string, string>; auth?: boolean } = {},
 ): Promise<T> {
-  const headers: Record<string, string> = { ...opts.headers };
-  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
-  const token = tokenStore.get();
-  if (token && opts.auth !== false) headers.Authorization = `Bearer ${token}`;
-
-  let res: Response;
-  try {
-    res = await fetch(API + path, {
+  const send = (token: string | null) => {
+    const headers: Record<string, string> = { ...opts.headers };
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    if (token && opts.auth !== false) headers.Authorization = `Bearer ${token}`;
+    return fetch(API + path, {
       method,
       headers,
+      credentials: "include",   // the sign-in cookie (only the /auth endpoints use it)
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     });
+  };
+
+  let token = tokenStore.get();
+  let res: Response;
+  try {
+    res = await send(token);
+    // The 15-minute access token ran out: renew it quietly and repeat the call once. (A 401 means the server
+    // did nothing, so repeating even a POST is safe.)
+    if (res.status === 401 && token && opts.auth !== false) {
+      const fresh = await silentRefresh();
+      if (fresh) { token = fresh; res = await send(fresh); }
+    }
   } catch {
     throw new ApiError(0, "Can't reach the server. Check your connection and try again.");
   }
@@ -91,7 +142,7 @@ export async function request<T>(
       tokenStore.clear();
       window.dispatchEvent(new Event(SESSION_EXPIRED));
     }
-    throw new ApiError(res.status, withReference(res.status, friendlyMessage(res.status, detailOf(body), retry), body), retry);
+    throw new ApiError(res.status, withReference(res.status, friendlyMessage(res.status, detailOf(body), retry), body), retry, codeOf(body));
   }
   return body as T;
 }
@@ -133,6 +184,12 @@ export type Movie = {
   poster_url: string | null; genre: string; language: string; rating: number | null;
   release_date: string | null; status: "now_showing" | "coming_soon";
 };
+export type CastMember = { name: string; character: string };
+export type MovieDetail = Movie & {
+  overview: string | null; cast: CastMember[]; trailer_youtube_id: string | null; viewer_rating: number | null; review_count: number;
+};
+export type Review = { id: number; stars: number; text: string; author: string; created_at: string; mine: boolean };
+export type Reviews = { average: number | null; count: number; can_review: boolean; mine: Review | null; items: Review[] };
 export type Theatre = { id: number; name: string; city: string };
 export type Screen = { id: number; theatre_id: number; name: string; layout: unknown[] };
 export type Showtime = {
@@ -151,7 +208,17 @@ export type Booking = {
   /** paid | processing (waiting for the bank / webhook) | failed | unpaid */
   payment_status: "paid" | "processing" | "failed" | "unpaid";
   created_at: string; payment_due_at: string | null; paid_at: string | null; user_id?: number;
+  discount_cents: number; coupon_code: string | null; snacks_cents: number; snacks: BookingSnack[];
 };
+export type BookingSnack = { name: string; unit_price_cents: number; qty: number };
+export type Snack = { id: number; name: string; description: string; price_cents: number };
+export type SnackAdmin = Snack & { active: boolean };
+export type CouponIn = {
+  code: string; description: string; kind: "percent" | "flat"; value: number; max_discount_cents: number | null;
+  min_order_cents: number; valid_from: string | null; valid_until: string | null; max_uses: number | null;
+  per_user_limit: number; active: boolean;
+};
+export type Coupon = CouponIn & { id: number; used: number };
 export type SeatOption = {
   labels: string[];                 // Best view / Best value / Cheapest / Also good / Closest to your budget
   seat_ids: number[]; seat_labels: string[]; seat_type: string;
@@ -190,16 +257,21 @@ export type TicketPublic = {
 };
 export type Ticket = TicketPublic & {
   booking_id: number; ticket_url: string; qr_image: string; ends_at: string; total_cents: number; directions_url: string;
+  discount_cents: number; snacks: BookingSnack[];
 };
 export type CheckInResult = "admitted" | "already_used" | "cancelled" | "too_early" | "expired" | "invalid";
 export type CheckIn = { result: CheckInResult; message: string; ticket: TicketPublic | null };
 
 /** Download a file that needs the sign-in token (a plain <a href> can't send it). */
 export async function downloadWithAuth(path: string, filename: string): Promise<void> {
-  const token = tokenStore.get();
+  const get = (token: string | null) => fetch(API + path, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
   let res: Response;
   try {
-    res = await fetch(API + path, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    res = await get(tokenStore.get());
+    if (res.status === 401 && tokenStore.get()) {
+      const fresh = await silentRefresh();   // the short access token may just have run out
+      if (fresh) res = await get(fresh);
+    }
   } catch {
     throw new ApiError(0, "Can't reach the server. Check your connection and try again.");
   }
@@ -245,24 +317,29 @@ export type PricePreview = { base: Record<string, number>; final: Record<string,
 export const api = {
   signup: (email: string, password: string) =>
     request<User>("POST", "/auth/signup", { body: { email, password }, auth: false }),
-  login: (email: string, password: string) =>
-    request<{ access_token: string }>("POST", "/auth/login", { body: { email, password }, auth: false }),
+  login: (email: string, password: string, captchaToken?: string) =>
+    request<{ access_token: string }>("POST", "/auth/login", { body: { email, password, captcha_token: captchaToken }, auth: false }),
   me: () => request<User>("GET", "/me"),
   logout: () => request<void>("POST", "/auth/logout"),
-  config: () => request<{ test_cards: boolean; payment_provider: "simulated" | "razorpay" }>("GET", "/config", { auth: false }),
+  config: () => request<{ test_cards: boolean; payment_provider: "simulated" | "razorpay"; captcha_site_key: string | null; google_client_id: string | null }>("GET", "/config", { auth: false }),
   razorpayOrder: (bookingId: number, key: string) =>
     request<RazorpayOrder>("POST", "/payments/razorpay/order", { body: { booking_id: bookingId }, headers: { "Idempotency-Key": key } }),
   razorpayVerify: (v: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string }) =>
     request<Booking>("POST", "/payments/razorpay/verify", { body: v }),
-  refresh: () => request<{ access_token: string }>("POST", "/auth/refresh"),
   otpRequest: (target: OtpTarget) =>
     request<OtpSent>("POST", "/auth/otp/request", { body: target, auth: false }),
+  google: (credential: string) =>
+    request<{ access_token: string }>("POST", "/auth/google", { body: { credential }, auth: false }),
   otpVerify: (target: OtpTarget, code: string) =>
     request<{ access_token: string }>("POST", "/auth/otp/verify", { body: { ...target, code }, auth: false }),
   cities: () => request<string[]>("GET", "/cities", { auth: false }),
   movies: (city?: string | null, status?: "now_showing" | "coming_soon") =>
     request<Movie[]>("GET", `/movies?limit=100${city ? `&city=${encodeURIComponent(city)}` : ""}${status ? `&status=${status}` : ""}`, { auth: false }),
-  movie: (id: number) => request<Movie>("GET", `/movies/${id}`, { auth: false }),
+  movie: (id: number) => request<MovieDetail>("GET", `/movies/${id}`, { auth: false }),
+  reviews: (movieId: number) => request<Reviews>("GET", `/movies/${movieId}/reviews`),   // sends the token when there is one: "mine"
+  writeReview: (movieId: number, stars: number, text: string) =>
+    request<Review>("PUT", `/movies/${movieId}/reviews/mine`, { body: { stars, text } }),
+  deleteReview: (movieId: number) => request<void>("DELETE", `/movies/${movieId}/reviews/mine`),
   showtimes: (opts: { movieId?: number; city?: string | null } = {}) =>
     request<Showtime[]>(
       "GET",
@@ -288,6 +365,17 @@ export const api = {
   bestSeats: (showtimeId: number, count: number, seatType?: string) =>
     request<Seat[]>("GET", `/showtimes/${showtimeId}/best-seats?count=${count}${seatType ? `&seat_type=${seatType}` : ""}`),
   seats: (showtimeId: number) => request<Seat[]>("GET", `/showtimes/${showtimeId}/seats`),
+  snacks: () => request<Snack[]>("GET", "/snacks", { auth: false }),
+  checkCoupon: (bookingId: number, code: string) =>
+    request<{ code: string; description: string; discount_cents: number }>("POST", "/coupons/check", { body: { booking_id: bookingId, code } }),
+  setExtras: (bookingId: number, couponCode: string | null, snacks: { snack_id: number; qty: number }[]) =>
+    request<Booking>("PUT", `/bookings/${bookingId}/extras`, { body: { coupon_code: couponCode, snacks } }),
+  adminCoupons: () => request<Coupon[]>("GET", "/admin/coupons"),
+  createCoupon: (c: CouponIn) => request<Coupon>("POST", "/admin/coupons", { body: c }),
+  updateCoupon: (id: number, c: CouponIn) => request<Coupon>("PUT", `/admin/coupons/${id}`, { body: c }),
+  adminSnacks: () => request<SnackAdmin[]>("GET", "/admin/snacks"),
+  createSnack: (s: { name: string; description: string; price_cents: number; active: boolean }) => request<SnackAdmin>("POST", "/admin/snacks", { body: s }),
+  updateSnack: (id: number, s: { name: string; description: string; price_cents: number; active: boolean }) => request<SnackAdmin>("PUT", `/admin/snacks/${id}`, { body: s }),
   hold: (seatIds: number[]) =>
     request<{ seat_ids: number[]; ttl_seconds: number }>("POST", "/holds", { body: { seat_ids: seatIds } }),
   release: (seatId: number) => request<void>("DELETE", `/holds/${seatId}`),
@@ -306,6 +394,10 @@ export const api = {
   ) => request<Split>("POST", `/bookings/${id}/split`, { body }),
   getSplit: (id: number) => request<Split>("GET", `/bookings/${id}/split`),
   cancelSplit: (id: number) => request<Split>("DELETE", `/bookings/${id}/split`),
+  shareOrder: (token: string) =>
+    request<Omit<RazorpayOrder, "booking_id">>("POST", `/pay/share/${token}/razorpay/order`, { auth: false }),
+  shareVerify: (token: string, v: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string }) =>
+    request<Share>("POST", `/pay/share/${token}/razorpay/verify`, { body: v, auth: false }),
   viewShare: (token: string) => request<ShareView>("GET", `/pay/share/${token}`, { auth: false }),
   payShare: (token: string) => request<Share>("POST", `/pay/share/${token}`, { auth: false }),
   chat: (message: string) => request<{ reply: string }>("POST", "/agent/chat", { body: { message } }),
@@ -314,6 +406,7 @@ export const api = {
     request<{ subscribed: boolean }>("POST", "/push/subscribe", { body: sub }),
   pushUnsubscribe: (endpoint: string) => request<{ subscribed: boolean }>("DELETE", "/push/subscribe", { body: { endpoint } }),
   pushTest: () => request<{ sent: number }>("POST", "/push/test"),
+  liveTicket: () => request<{ ticket: string; expires_in: number }>("POST", "/live/ticket"),
   ticket: (bookingId: number) => request<Ticket>("GET", `/bookings/${bookingId}/ticket`),
   emailTicket: (bookingId: number) => request<{ sent_to: string }>("POST", `/bookings/${bookingId}/ticket/email`),
   ticketCalendar: (bookingId: number) => downloadWithAuth(`/bookings/${bookingId}/ticket.ics`, `ticket-${bookingId}.ics`),
@@ -321,6 +414,9 @@ export const api = {
   checkIn: (code: string) => request<CheckIn>("POST", `/tickets/${encodeURIComponent(code)}/check-in`),
   // admin
   dashboard: (days: number) => request<Dashboard>("GET", `/admin/dashboard?days=${days}`),
+  stuckRefunds: () => request<StuckRefunds>("GET", "/admin/refunds"),
+  retryRefund: (attemptId: number) => request<{ result: string }>("POST", `/admin/refunds/${attemptId}/retry`),
+  retrySplitRefunds: () => request<{ result: string }>("POST", "/admin/refunds/split/retry"),
   pricingRules: () => request<PricingRule[]>("GET", "/admin/pricing-rules"),
   createPricingRule: (body: PricingRuleIn) => request<PricingRule>("POST", "/admin/pricing-rules", { body }),
   updatePricingRule: (id: number, body: PricingRuleIn) => request<PricingRule>("PUT", `/admin/pricing-rules/${id}`, { body }),
@@ -337,6 +433,13 @@ export const api = {
 };
 
 export const CUR = "₹";
+export type StuckRefunds = {
+  threshold_minutes: number;
+  payments: { attempt_id: number; booking_id: number; user_email: string | null; amount_cents: number; provider: string;
+    charge_id: string | null; reason: string | null; failures: number; last_error: string | null; since: string }[];
+  split_money: { entry_id: number; kind: string; share_id: number; amount_cents: number; since: string }[];
+};
+
 export const money = (cents: number) => `${CUR}${(cents / 100).toFixed(2)}`;
 export const when = (iso: string) =>
   new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });

@@ -47,7 +47,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import Booking, BookingSeat, ShowtimeSeat
+from app.models import Booking, BookingSeat, PaymentAttempt, ShowtimeSeat
 
 ACTIVE_STATUSES = ("pending_payment", "confirmed")
 
@@ -150,7 +150,26 @@ def book_seats(
         raise
 
 
+class CancelNotAllowed(Exception):
+    """A paid booking that can no longer be cancelled for a refund. args[0] is the reason, for the customer."""
+
+
+def _check_refundable(booking: Booking, now: datetime) -> None:
+    if booking.checked_in_at:
+        raise CancelNotAllowed("This ticket has already been used, so it can't be cancelled.")
+    last = booking.showtime.starts_at - timedelta(minutes=settings.refund_cutoff_minutes)
+    if now > last:
+        raise CancelNotAllowed(
+            f"A paid booking can be cancelled up to {settings.refund_cutoff_minutes} minutes before the show starts."
+        )
+
+
 def cancel_booking(db: Session, user_id: int, booking_id: int) -> Booking:
+    """Cancel a booking, freeing its seats. A PAID booking is also REFUNDED (until the cutoff before the show):
+    its payment attempt is marked refunded in the SAME transaction as the cancellation, so a crash right
+    after cannot lose the refund (the sweeper re-checks refunded attempts and finishes the job)."""
+    refund_args = None
+    refund_amount = 0
     try:
         booking = db.scalar(
             select(Booking).where(Booking.id == booking_id).with_for_update().execution_options(populate_existing=True)
@@ -160,17 +179,48 @@ def cancel_booking(db: Session, user_id: int, booking_id: int) -> Booking:
         if booking.user_id != user_id:
             raise NotYourBooking(booking_id)
         if booking.status != "cancelled":
+            now = datetime.now(UTC)
+            was_paid = booking.status == "confirmed"
+            if was_paid:
+                _check_refundable(booking, now)
             booking.status = "cancelled"
-            booking.cancelled_at = datetime.now(UTC)
+            booking.cancelled_at = now
             # BookingSeat.status is a denormalized copy - see app/models.py - so
             # it has to be updated in lockstep, in the same transaction.
             db.execute(update(BookingSeat).where(BookingSeat.booking_id == booking_id).values(status="cancelled"))
-            # A cancelled booking can't be paid for by friends either (A5).
+            if was_paid:
+                paid = db.scalar(
+                    select(PaymentAttempt)
+                    .where(PaymentAttempt.booking_id == booking_id, PaymentAttempt.status == "succeeded")
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if paid is not None and paid.charge_id:
+                    paid.status = "refunded"
+                    paid.refund_started_at = now
+                    paid.failure_reason = "booking cancelled by the customer"
+                    refund_args = (paid.provider, paid.gateway_key, paid.charge_id, paid.amount_cents)
+                    refund_amount = paid.amount_cents
+            # A cancelled booking can't be paid for by friends either (A5); friends who paid are refunded.
             from app.services import split_service
 
             split_service.cancel_split_for_booking_in_txn(db, booking_id)
             db.commit()
-        return booking
     except Exception:
         db.rollback()
         raise
+    if refund_args:
+        from app.services import payment_service
+
+        payment_service.refund_payment(*refund_args)
+        from app.services import ticket_email
+
+        ticket_email.notify_refund(booking.id, refund_amount, "cancelled")  # best effort; started once per payment
+    if booking.status == "cancelled":
+        from app import live
+        from app.services import split_service
+
+        live.publish_showtime(booking.showtime_id)  # the seats are free again
+        live.publish_user(user_id, booking.id)
+        split_service.process_pending_ledger(db)  # friends who had paid a share get their money back too
+    return booking

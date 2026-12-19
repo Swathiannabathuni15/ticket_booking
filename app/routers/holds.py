@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import live
 from app.config import settings
 from app.db import get_db
 from app.deps import get_current_user
@@ -70,16 +71,23 @@ def create_hold(
         ) from None
     except holds.HoldUnavailable:
         _unavailable()
+    for showtime_id in set(seat_showtime.values()):
+        live.publish_showtime(showtime_id)  # other people's seat maps update at once
     return HoldOut(seat_ids=result["seat_ids"], ttl_seconds=result["ttl_seconds"])
 
 
 @router.delete("/{seat_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(limit_holds_per_user)])
 def release_hold(
     seat_id: int,
+    db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
     r: redis.Redis = Depends(get_redis),
 ):
     try:
-        holds.release_hold(r, seat_id, user.id)
+        released = holds.release_hold(r, seat_id, user.id)
     except holds.HoldUnavailable:
         _unavailable()
+    if released:
+        showtime_id = db.scalar(select(ShowtimeSeat.showtime_id).where(ShowtimeSeat.id == seat_id))
+        if showtime_id is not None:
+            live.publish_showtime(showtime_id)

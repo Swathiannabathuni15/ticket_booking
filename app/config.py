@@ -24,9 +24,18 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     # Stay signed in: 30 days, renewed every time the site is opened (POST /auth/refresh),
     # so people who use the site are not asked to sign in again.
-    jwt_expire_minutes: int = 60 * 24 * 30
+    jwt_expire_minutes: int = 15  # the access token is short: the refresh cookie renews it (see refresh_service)
     # A session can be renewed again and again, but never beyond this many days from the original sign-in.
     max_session_days: int = 90
+    # The long-lived part of a sign-in is an HttpOnly cookie that JavaScript cannot read.
+    refresh_token_days: int = (
+        30  # idle time before sign-in is needed again (each use slides it, up to max_session_days)
+    )
+    refresh_cookie_name: str = "refresh_token"
+    refresh_cookie_path: str = "/api/v1/auth"  # the browser sends it only to the sign-in endpoints
+    cookie_secure: bool = False  # True = https only. Must be True in production.
+    cookie_samesite: str = "lax"  # "lax", "strict" or "none" (none: website and API on different sites; needs secure)
+    refresh_reuse_grace_seconds: int = 10  # two tabs refreshing at the same moment are not an attack
     db_pool_size: int = 20
     # How long a request waits for a free DB connection before we shed it as a 503.
     db_pool_timeout_seconds: int = 5
@@ -42,8 +51,15 @@ class Settings(BaseSettings):
     rate_limit_login_per_window: int = 10
     rate_limit_hold_per_window: int = 30
     rate_limit_booking_per_window: int = 10
+    rate_limit_review_per_window: int = 10
 
     payment_due_minutes: int = 10
+    # A PAID booking can be cancelled (and refunded) until this long before the show starts. After that it
+    # cannot, or someone could watch the movie and then ask for the money back.
+    refund_cutoff_minutes: int = 60
+    refund_stuck_after_minutes: int = 10  # a refund not confirmed this long shows up on the admin Refunds page
+    # Live updates (Server-Sent Events): the most open streams one server process will hold.
+    live_max_connections: int = 2000
     payment_sweep_interval_seconds: int = 30
 
     # Browser origins allowed to call the API (comma separated). Vite dev server by default.
@@ -88,6 +104,13 @@ class Settings(BaseSettings):
 
     # Rate limits are per IDENTITY (email, phone, or signed-in user id), not per IP address.
     rate_limit_user_per_second: int = 20  # the "gateway": any signed-in user, all endpoints
+    # Visitors who are not signed in are counted by network address (there is no account to count).
+    rate_limit_anon_per_second: int = 30
+    rate_limit_anon_per_minute: int = 300
+    # How many reverse proxies / load balancers sit in front of the API (each one appends to X-Forwarded-For).
+    # 0 = none: use the connecting address. Wrong settings make every visitor look like ONE address (all limited
+    # together) or let a visitor choose their own address, so set it to what your host really has.
+    trusted_proxy_hops: int = 0
     rate_limit_payment_per_window: int = 10
 
     # Who takes the money: "simulated" (the fake bank below: no keys, no real anything) or "razorpay"
@@ -115,7 +138,7 @@ class Settings(BaseSettings):
     vapid_private_key: str = ""
     vapid_public_key: str = ""
     vapid_subject: str = "mailto:admin@example.com"
-    reminder_minutes: int = 15
+    reminder_minutes: int = 10
     # "Morning / evening" in the seat finder means the clock where the cinemas are.
     display_timezone: str = "Asia/Kolkata"
     # > 0: the server's background loop keeps showtimes created this many days ahead (0 = off;
@@ -124,6 +147,19 @@ class Settings(BaseSettings):
 
     # The website's public address. The QR code on a ticket points at <this>/ticket/<code>.
     public_base_url: str = "http://localhost:5173"
+
+    # Sign in with Google: the OAuth client id from the Google Cloud console (public, not a secret). Empty = off.
+    google_client_id: str = ""
+
+    # Captcha on password sign-in (Cloudflare Turnstile). "off" = never asked. When on, a person is asked only
+    # after `captcha_after_failures` wrong passwords for the same email: nobody is ever locked out.
+    # Cloudflare publishes dummy keys for testing (see README); real keys come from the Cloudflare dashboard.
+    captcha_provider: str = "off"  # "off" or "turnstile"
+    turnstile_site_key: str = ""
+    turnstile_secret_key: str = ""
+    turnstile_verify_url: str = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+    captcha_after_failures: int = 3
+    captcha_failure_window_seconds: int = 900
 
     # Split-the-bill share links
     split_link_ttl_hours: int = 48
@@ -170,6 +206,18 @@ class Settings(BaseSettings):
             problems.append(
                 "CORS_ORIGIN_REGEX still allows localhost and home networks. Set CORS_ORIGIN_REGEX= (empty) and list your website in CORS_ORIGINS."
             )
+        if not self.cookie_secure:
+            problems.append(
+                "COOKIE_SECURE is off: the sign-in cookie would travel over plain http. Set COOKIE_SECURE=true."
+            )
+        if self.cookie_samesite.lower() not in ("lax", "strict", "none"):
+            problems.append("COOKIE_SAMESITE must be lax, strict or none.")
+        elif self.cookie_samesite.lower() == "none" and not self.cookie_secure:
+            problems.append("COOKIE_SAMESITE=none needs COOKIE_SECURE=true.")
+        if self.captcha_provider not in ("off", "turnstile"):
+            problems.append("CAPTCHA_PROVIDER must be 'off' or 'turnstile'.")
+        elif self.captcha_provider == "turnstile" and not (self.turnstile_site_key and self.turnstile_secret_key):
+            problems.append("CAPTCHA_PROVIDER=turnstile needs TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY.")
         if not self.public_base_url.startswith("https://"):
             problems.append(
                 "PUBLIC_BASE_URL is not an https:// address, so the QR codes on tickets would point nowhere useful. "

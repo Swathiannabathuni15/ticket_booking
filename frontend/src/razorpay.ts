@@ -33,7 +33,7 @@ export type RazorpayResult =
   | { kind: "closed"; failure: string | null };   // the window was closed; `failure` = why the last try failed, if it did
 
 /** Open the window for an order and wait until the customer pays or closes it. */
-export async function payWithRazorpay(order: RazorpayOrder, email?: string | null): Promise<RazorpayResult> {
+export async function payWithRazorpay(order: Omit<RazorpayOrder, "booking_id">, email?: string | null): Promise<RazorpayResult> {
   await loadRazorpay();
   const Ctor = window.Razorpay;
   if (!Ctor) throw new Error("The payment window is not available.");
